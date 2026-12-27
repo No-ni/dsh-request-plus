@@ -168,6 +168,73 @@ async function loadClient() {
   });
   return client;
 }
+test("completed installation stays pending until the exact boot/version is acknowledged and a cold restart clears it", async t => {
+  const local = await fixture(t), bytes = tarPackage(files());
+  const updater = createUpdater({ ...local, runningManifest: current, hostVersion: "0.3.0-rc.3",
+    fetcher: async url => url.endsWith(".json") ? Response.json(metadata(bytes)) : new Response(bytes) });
+  await updater.check(); await updater.install(metadata(bytes));
+  const done = await updater.settled(); assert.equal(done.completionPending, true);
+  await assert.rejects(updater.acknowledge("other", next.version), /启动/);
+  await assert.rejects(updater.acknowledge(done.bootId, current.version), /安装版本/);
+  assert.equal((await updater.snapshot()).completionPending, true);
+  await updater.acknowledge(done.bootId, next.version);
+  assert.equal((await updater.snapshot()).completionPending, false);
+  assert.equal((await updater.check()).completionPending, false);
+  const cold = createUpdater({ ...local, runningManifest: next, hostVersion: "0.3.0-rc.3" });
+  assert.equal((await cold.snapshot()).restartRequired, false); assert.equal((await cold.snapshot()).completionPending, false);
+});
+test("new routes retain completion acknowledgement for a pre-upgrade updater across renderer reloads", async () => {
+  const state = { status: "installed", bootId: "legacy-host", installedVersion: next.version, runningVersion: current.version, restartRequired: true };
+  const legacy = { snapshot: async () => state, acknowledge: async bootId => { assert.equal(bootId, state.bootId); return state; } };
+  const routes = updateRoutes(legacy), snapshot = routes[0], ack = routes.find(route => route.path.endsWith("/ack"));
+  const get = () => snapshot.fetch(new Request("https://fixture.invalid" + snapshot.path)).then(res => res.json());
+  assert.equal((await get()).completionPending, true);
+  for (const installedVersion of [false, current.version]) {
+    const response = await ack.fetch(new Request("https://fixture.invalid" + ack.path, { method: "POST", body: JSON.stringify({ bootId: state.bootId, installedVersion }) }));
+    assert.equal(response.status, 400); assert.equal((await get()).completionPending, true);
+  }
+  const response = await ack.fetch(new Request("https://fixture.invalid" + ack.path, { method: "POST", body: JSON.stringify({ bootId: state.bootId, installedVersion: next.version }) }));
+  assert.equal(response.status, 200); assert.equal((await response.json()).completionPending, false);
+  const reloaded = updateRoutes(legacy)[0];
+  assert.equal((await (await reloaded.fetch(new Request("https://fixture.invalid" + reloaded.path))).json()).completionPending, false);
+});
+test("client restores completion after remount without another source check, acknowledges later and keeps manual current checks inline", async () => {
+  const client = await loadClient(); let checks = 0, acknowledgements = 0;
+  const state = { status: "current", bootId: "completion-fixture", installedVersion: next.version, runningVersion: current.version,
+    restartRequired: true, completionPending: true, latest: metadata(tarPackage(files())) };
+  const fetcher = async (url, init) => {
+    if (url.endsWith("/ack")) { acknowledgements++; assert.deepEqual(JSON.parse(init.body), { bootId: state.bootId, installedVersion: next.version }); }
+    if (url.endsWith("/check")) checks++;
+    return Response.json(state);
+  };
+  const ctl = client.createUpdateController({ fetcher }); ctl.start(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(ctl.getSnapshot().open, true); assert.equal(ctl.getSnapshot().completion, true); assert.equal(checks, 0); ctl.stop();
+  const remounted = client.createUpdateController({ fetcher }); remounted.start(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(remounted.getSnapshot().open, true); remounted.close(); await tick(); assert.equal(acknowledgements, 1); remounted.stop();
+  const acknowledged = client.createUpdateController({ fetcher }); acknowledged.start(); for (let i = 0; i < 5; i++) await tick();
+  assert.equal(acknowledged.getSnapshot().open, false); await acknowledged.check(); assert.equal(acknowledged.getSnapshot().open, false); acknowledged.stop();
+});
+test("client restores legacy-host completion and a pending installation before its terminal poll", async () => {
+  const client = await loadClient(), timers = new Map(); let sequence = 0, phase = "downloading", checks = 0;
+  const ctl = client.createUpdateController({ delay: (callback, ms) => { const id = ++sequence; timers.set(id, { callback, ms }); return id; }, cancelDelay: id => timers.delete(id),
+    fetcher: async url => { if (url.endsWith("/check")) checks++; return Response.json({ status: phase, bootId: "legacy-completion-fixture", installedVersion: phase === "installed" ? next.version : current.version,
+      runningVersion: current.version, restartRequired: phase === "installed", latest: metadata(tarPackage(files())) }); } });
+  ctl.start(); for (let i = 0; i < 5; i++) await tick(); assert.equal(ctl.getSnapshot().open, true); assert.equal(checks, 0);
+  ctl.close(); assert.equal(ctl.getSnapshot().open, true); phase = "installed";
+  const poll = [...timers].find(([, timer]) => timer.ms === 1000); timers.delete(poll[0]); await poll[1].callback();
+  assert.equal(ctl.getSnapshot().completion, true); assert.equal(ctl.getSnapshot().open, true); assert.equal(timers.size, 0); ctl.stop();
+});
+test("restart is user-triggered, single-flight and keeps completion open after cancellation or failure", async () => {
+  const client = await loadClient(); let restarts = 0, release, fail = false;
+  const restart = async () => { restarts++; if (fail) throw new Error("native failure"); await new Promise(done => { release = done; }); };
+  const ctl = client.createUpdateController({ restart, fetcher: async () => Response.json({ status: "installed", bootId: "restart-fixture", installedVersion: next.version,
+    runningVersion: current.version, restartRequired: true, completionPending: true }) });
+  await ctl.restart(); assert.equal(restarts, 0); ctl.start(); for (let i = 0; i < 5; i++) await tick(); assert.equal(restarts, 0);
+  const pending = ctl.restart(); await ctl.restart(); assert.equal(restarts, 1); assert.equal(ctl.getSnapshot().restarting, true);
+  ctl.close(); assert.equal(ctl.getSnapshot().open, true); release(); await pending;
+  assert.equal(ctl.getSnapshot().open, true); assert.equal(ctl.getSnapshot().restarting, false);
+  fail = true; await ctl.restart(); assert.match(ctl.getSnapshot().restartError, /手动退出/); assert.equal(ctl.getSnapshot().open, true); ctl.stop();
+});
 test("current release stays inline on startup and repeated manual checks, including pending restart", async () => {
   const client = await loadClient();
   for (const restartRequired of [false, true]) {

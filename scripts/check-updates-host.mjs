@@ -93,6 +93,15 @@ try {
   const journal = JSON.parse(await readFile(join(profileDir, ".request-plus/updates/install.json"), "utf8"));
   assert.equal(await readFile(join(journal.backup, "old.txt"), "utf8"), "old version");
   ok("POST install, verified download, backup, file switch and serial GET polling finish through the real bridge");
+  assert.equal(ctl.getSnapshot().completion, true); assert.equal(ctl.getSnapshot().open, true); ctl.stop();
+  ctl = client.createUpdateController({ fetcher }); ctl.start();
+  await waitFor(() => ctl.getSnapshot().open && ctl.getSnapshot().completion);
+  assert.equal(ctl.getSnapshot().installedVersion, next.version); assert.equal(ctl.getSnapshot().runningVersion, current.version);
+  ok("a fresh renderer controller restores the pending completion after the package file switch");
+  ctl.close(); await waitFor(async () => !(await updater.snapshot()).completionPending); ctl.stop();
+  ctl = client.createUpdateController({ fetcher }); ctl.start();
+  await waitFor(() => ctl.getSnapshot().status === "installed"); assert.equal(ctl.getSnapshot().open, false);
+  ok("POST completion acknowledgement survives another renderer remount without another popup");
   await ctl.check(); assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().restartRequired, true); assert.equal(ctl.getSnapshot().open, false);
   ok("manual checks close the completed dialog when the disk already has the latest version");
   const repeat = await post("/api/request-plus/updates/install", { version: next.version, sha256: release.sha256 }); assert.equal(repeat.status, 400);
