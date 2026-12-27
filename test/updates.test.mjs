@@ -168,6 +168,32 @@ async function loadClient() {
   });
   return client;
 }
+test("current release stays inline on startup and repeated manual checks, including pending restart", async () => {
+  const client = await loadClient();
+  for (const restartRequired of [false, true]) {
+    let acknowledgements = 0;
+    const ctl = client.createUpdateController({ fetcher: async (url) => {
+      if (url.endsWith("/ack")) acknowledgements++;
+      return Response.json({ status: "current", installedVersion: "0.1.1", runningVersion: restartRequired ? "0.1.0" : "0.1.1",
+        latest: metadata(tarPackage(files())), restartRequired, prompt: false });
+    } });
+    ctl.start(); for (let i = 0; i < 5; i++) await tick();
+    assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().open, false);
+    for (let i = 0; i < 2; i++) {
+      await ctl.check(); assert.equal(ctl.getSnapshot().open, false); assert.equal(ctl.getSnapshot().status, "current");
+      assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); assert.equal(ctl.getSnapshot().restartRequired, restartRequired);
+    }
+    assert.equal(acknowledgements, 0); ctl.stop();
+  }
+});
+test("manual checking opens an available offer and closes an old offer when the source becomes current", async () => {
+  const client = await loadClient(); let status = "available";
+  const ctl = client.createUpdateController({ fetcher: async () => Response.json({ status, installedVersion: "0.1.0",
+    latest: metadata(tarPackage(files())), prompt: false, supported: true, compatible: status === "available" }) });
+  await ctl.check(); assert.equal(ctl.getSnapshot().open, true); assert.equal(ctl.getSnapshot().status, "available");
+  status = "current"; await ctl.check(); assert.equal(ctl.getSnapshot().open, false); assert.equal(ctl.getSnapshot().status, "current");
+  status = "available"; await ctl.check(); assert.equal(ctl.getSnapshot().open, true); ctl.stop();
+});
 test("client startup, close/manual reopen, acknowledgement and stable subscriptions survive a rapid unmount/remount", async () => {
   const client = await loadClient(); let checks = 0, acknowledgements = 0, shown = false;
   const ctl = client.createUpdateController({ fetcher: async (url, init) => {
@@ -214,8 +240,8 @@ test("first check failure retains the readable installed version, clears stale o
   } });
   await ctl.check();
   assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); assert.equal(ctl.getSnapshot().status, "error");
-  assert.equal(ctl.getSnapshot().operation, "check"); assert.equal(ctl.getSnapshot().latest, null); assert.equal(ctl.getSnapshot().open, true);
-  fail = false; await ctl.check(); assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().error, null);
+  assert.equal(ctl.getSnapshot().operation, "check"); assert.equal(ctl.getSnapshot().latest, null); assert.equal(ctl.getSnapshot().open, false);
+  fail = false; await ctl.check(); assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().error, null); assert.equal(ctl.getSnapshot().open, false);
   ctl.stop();
 });
 
@@ -231,6 +257,6 @@ test("empty, non-JSON and malformed update responses produce readable errors wit
   ]) {
     const ctl = client.createUpdateController({ fetcher: async (_url, init) => init.method === "GET"
       ? Response.json({ status: "current", installedVersion: "0.1.1" }) : makeResponse() });
-    await ctl.check(); assert.equal(ctl.getSnapshot().error, expected); assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); ctl.stop();
+    await ctl.check(); assert.equal(ctl.getSnapshot().error, expected); assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); assert.equal(ctl.getSnapshot().open, false); ctl.stop();
   }
 });

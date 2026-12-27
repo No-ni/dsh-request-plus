@@ -29,7 +29,7 @@ const files = new Map([["package.json", JSON.stringify(next)], ["lib/index.js", 
 const bytes = tarPackage(files);
 const release = { name: manifest.name, version: next.version, sha256: sha256(bytes), size: bytes.length,
   url: new URL("dsh-request-plus-0.1.2.tgz", UPDATE_SOURCE).href, notes: ["HTTP bridge regression"], publishedAt: "2026-12-27T00:00:00Z" };
-const ctx = new Context(); let server, ctl, peer, webRoute, downloads = 0, checks = 0;
+const ctx = new Context(); let server, ctl, peer, webRoute, downloads = 0, checks = 0, advertised = release;
 const ok = label => { checks++; console.log("  OK " + label); };
 const waitFor = async predicate => {
   for (let i = 0; i < 300; i++) { if (await predicate()) return; await new Promise(done => setTimeout(done, 10)); }
@@ -42,7 +42,7 @@ try {
   const registration = JSON.stringify({ private: true, dependencies: { [manifest.name]: "link:" + packageRoot } });
   await writeFile(join(profileDir, "package.json"), registration);
   const updater = createUpdater({ profileDir, root: packageRoot, runningManifest: current, hostVersion: hostManifest.version,
-    fetcher: async url => { if (url === UPDATE_SOURCE) return Response.json(release); assert.equal(url, release.url); downloads++; return new Response(bytes); } });
+    fetcher: async url => { if (url === UPDATE_SOURCE) return Response.json(advertised); assert.equal(url, release.url); downloads++; return new Response(bytes); } });
   ctx.reflect.provide("webServer", { register(route) { webRoute = route; return () => {}; } });
   await ctx.plugin(connection, {}); await waitFor(() => webRoute && ctx.get("connection"));
   peer = ctx.get("connection").browserPeer;
@@ -64,7 +64,13 @@ try {
   vm.runInNewContext(await readFile(join(root, "lib/client.js"), "utf8"), {
     window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => ({})); } } }, URL, AbortController, setTimeout, clearTimeout,
   });
-  ctl = client.createUpdateController({ fetcher }); ctl.start();
+  ctl = client.createUpdateController({ fetcher });
+  advertised = { ...release, version: current.version, url: new URL("dsh-request-plus-" + current.version + ".tgz", UPDATE_SOURCE).href };
+  await ctl.check(); await ctl.check();
+  assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().open, false);
+  assert.equal(ctl.getSnapshot().installedVersion, current.version); assert.equal(downloads, 0);
+  ok("repeated manual checks of the current release stay inline through the physical HTTP bridge");
+  advertised = release; ctl.start();
   await waitFor(() => ctl.getSnapshot().open && ctl.getSnapshot().status === "available");
   assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); assert.equal(ctl.getSnapshot().latest.version, "0.1.2");
   await waitFor(async () => !(await updater.check({ automatic: true })).prompt);
@@ -87,7 +93,8 @@ try {
   const journal = JSON.parse(await readFile(join(profileDir, ".request-plus/updates/install.json"), "utf8"));
   assert.equal(await readFile(join(journal.backup, "old.txt"), "utf8"), "old version");
   ok("POST install, verified download, backup, file switch and serial GET polling finish through the real bridge");
-  await ctl.check(); assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().restartRequired, true);
+  await ctl.check(); assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().restartRequired, true); assert.equal(ctl.getSnapshot().open, false);
+  ok("manual checks close the completed dialog when the disk already has the latest version");
   const repeat = await post("/api/request-plus/updates/install", { version: next.version, sha256: release.sha256 }); assert.equal(repeat.status, 400);
   assert.match((await repeat.json()).error, /重启/); assert.equal(downloads, 1);
   ok("checking after installation reports the disk version and prevents another install before restart");
