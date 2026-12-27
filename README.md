@@ -18,6 +18,8 @@
 
 GitHub Release 中的同名 `.tgz` 与下载源安装包保持相同；可对照 `SHA256SUMS` 校验，Release tag 指向对应源码提交。源码 ZIP 的哈希与安装包不同，SHA-256 用于验证安装包一致性。
 
+0.1.1 的首次更新检查存在请求格式错误，已在 0.1.2 修复。仍使用 0.1.1 时，请先通过宿主插件管理入口安装 Release 中的 0.1.2 包，再使用插件内更新。
+
 ## 配置
 
 `www.didudidu.asia`、`154.219.111.56` 按实际请求地址固定启用 br。关闭开关、选择 gzip 或提高用户阈值都不能覆盖这条规则；不依赖配置自动写入。仍使用 1 KiB 阈值、仅发送更小的压缩结果，并保留已有正文编码。两站的 400/415/422 响应不会触发插件的 gzip 重发。其他站点按用户设置处理。
@@ -56,6 +58,7 @@ DSH `0.3.0-rc.3` 会同时约束单图编码大小和请求图片的 Base64 总�
 node scripts/build.mjs
 node scripts/check.mjs
 node --expose-internals scripts/check-host.mjs --host-modules /path/to/dsh/node_modules
+node scripts/check-updates-host.mjs --host-modules /path/to/dsh/node_modules
 ```
 
 第三条要求实际宿主模块，当前维护样本固定为 `0.3.0-rc.3`，已使用本地 DSH NEXT `2.0.29-next` 应用包的实际模块完成隔离验证；包括真实 Boot、Loader、ConfigEditor、Settings 文件保存、重启、HMR 和 PI/SDK 模拟传输。完整应用、真实模型和浏览器 UI 验收仍需另行执行。纯 JavaScript 源码即产物，根目录无需生成或提交 vendor。

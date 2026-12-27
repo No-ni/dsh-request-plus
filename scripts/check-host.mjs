@@ -295,7 +295,8 @@ try {
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(routes.length, 6);
   assert.equal(routes[0].path, "/api/request-plus/version");
-  assert.deepEqual(await (await routes[0].fetch()).json(), { version: "0.1.1", distribution: "local" });
+  assert.deepEqual(await (await routes[0].fetch()).json(), { version: JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version, distribution: "local" });
+  assert.ok(routes.every(route => route.requestBody === "buffered"), "all exact routes must declare the actual connection body contract");
   const requestRoute = routes.find(route => route.path === "/api/request-plus/requests");
   assert.equal((await requestRoute.fetch(new Request("https://fixture.invalid/api/request-plus/requests"))).status, 400);
   const emptyHistory = await requestRoute.fetch(new Request("https://fixture.invalid/api/request-plus/requests?sessionId=empty"));

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import vm from "node:vm";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { sha256, compareVersions, validateRelease, unpackPackage, installPackage, recoverInstallation } from "../lib/update-package.js";
-import { createUpdater, readDownload, UPDATE_SOURCE } from "../lib/updates.js";
+import { createUpdater, readDownload, UPDATE_SOURCE, updateRoutes } from "../lib/updates.js";
 import { tarPackage, buildRelease } from "../scripts/pack-release.mjs";
 
 const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
@@ -137,6 +137,30 @@ test("release pack is reproducible, includes runtime only and binds the actual s
   assert.equal(a.release.github.commit, options.commit);
 });
 
+test("update routes declare the host body mode and reject malformed or oversized JSON before calling the updater", async () => {
+  const calls = [];
+  const routes = updateRoutes({ snapshot: async () => ({ status: "current" }), check: async body => { calls.push(body); return { status: "current" }; } });
+  assert.ok(routes.every(route => route.requestBody === "buffered"));
+  const check = routes.find(route => route.path.endsWith("/check"));
+  for (const body of ["", "{", "null", "[]", "true", '{"automatic":"false"}']) {
+    const response = await check.fetch(new Request("https://fixture.invalid" + check.path, { method: "POST", body }));
+    assert.equal(response.status, 400); assert.equal((await response.json()).error, "更新请求格式无效");
+  }
+  const large = await check.fetch(new Request("https://fixture.invalid" + check.path, { method: "POST", body: JSON.stringify({ automatic: false, extra: "中".repeat(350) }) }));
+  assert.equal(large.status, 400); assert.match((await large.json()).error, /过大/); assert.equal(calls.length, 0);
+  const response = await check.fetch(new Request("https://fixture.invalid" + check.path, { method: "POST", body: '{"automatic":false}' }));
+  assert.equal(response.status, 200); assert.equal(response.headers.get("cache-control"), "no-store"); assert.deepEqual(calls, [{ automatic: false }]);
+});
+
+test("a failed recheck clears the previous offer and cannot install stale release metadata", async t => {
+  const local = await fixture(t), bytes = tarPackage(files()); let fail = false, installs = 0;
+  const updater = createUpdater({ ...local, runningManifest: current, hostVersion: "0.3.0-rc.3", installer: async () => installs++,
+    fetcher: async () => { if (fail) throw new Error("offline"); return Response.json(metadata(bytes)); } });
+  const first = await updater.check(); assert.equal(first.status, "available");
+  fail = true; const second = await updater.check(); assert.equal(second.status, "error"); assert.equal(second.latest, null);
+  await assert.rejects(updater.install(first.latest), /信息已变化/); assert.equal(installs, 0);
+});
+
 async function loadClient() {
   let client;
   vm.runInNewContext(await readFile(new URL("../lib/client.js", import.meta.url), "utf8"), {
@@ -148,6 +172,10 @@ test("client startup, close/manual reopen, acknowledgement and stable subscripti
   const client = await loadClient(); let checks = 0, acknowledgements = 0, shown = false;
   const ctl = client.createUpdateController({ fetcher: async (url, init) => {
     if (url.endsWith("/ack")) { acknowledgements++; shown = true; return Response.json({ status: "available" }); }
+    if (init.method === "GET") {
+      await tick(); if (init.signal.aborted) throw new DOMException("aborted", "AbortError");
+      return Response.json({ status: "idle", installedVersion: "0.1.1" });
+    }
     checks++; await tick();
     if (init.signal.aborted) throw new DOMException("aborted", "AbortError");
     return Response.json({ status: "available", bootId: "fixture", prompt: !shown, latest: metadata(tarPackage(files())) });
@@ -155,7 +183,7 @@ test("client startup, close/manual reopen, acknowledgement and stable subscripti
   let renders = 0; const dispose = ctl.subscribe(() => renders++);
   assert.equal(ctl.getSnapshot(), ctl.getSnapshot()); ctl.start(); ctl.stop(); ctl.start();
   for (let i = 0; i < 8; i++) await tick();
-  assert.equal(ctl.getSnapshot().open, true); assert.equal(acknowledgements, 1); assert.equal(checks, 2);
+  assert.equal(ctl.getSnapshot().open, true); assert.equal(acknowledgements, 1); assert.equal(checks, 1);
   ctl.close(); assert.equal(ctl.getSnapshot().open, false); await ctl.check(); assert.equal(ctl.getSnapshot().open, true);
   ctl.stop(); dispose(); assert.ok(renders > 0);
 });
@@ -167,6 +195,7 @@ test("client polling is serial, finishes after install and disposal aborts its a
     if (url.endsWith("/install")) { installs++; return Response.json({ status: "downloading", latest: metadata(tarPackage(files())) }); }
     if (url.endsWith("/ack")) return Response.json({ status: "available" });
     if (url.endsWith("/check")) return Response.json({ status: "available", prompt: false, latest: metadata(tarPackage(files())) });
+    if (!installs) return Response.json({ status: "idle", installedVersion: "0.1.1" });
     polls++; return Response.json({ status: "installed", restartRequired: true });
   } });
   ctl.start(); for (let i = 0; i < 5; i++) await tick(); await ctl.check();
@@ -174,4 +203,34 @@ test("client polling is serial, finishes after install and disposal aborts its a
   const poll = [...timers].find(([, value]) => value.ms === 1000); timers.delete(poll[0]); await poll[1].callback();
   assert.equal(polls, 1); assert.equal(maxActive, 1); assert.equal(ctl.getSnapshot().restartRequired, true); assert.equal(timers.size, 0);
   ctl.stop(); assert.equal(timers.size, 0);
+});
+
+test("first check failure retains the readable installed version, clears stale offers and manual retry recovers", async () => {
+  const client = await loadClient(); let fail = true;
+  const ctl = client.createUpdateController({ fetcher: async (url, init) => {
+    if (init.method === "GET") return Response.json({ status: "available", installedVersion: "0.1.1", runningVersion: "0.1.1", latest: metadata(tarPackage(files())), supported: true, compatible: true });
+    assert.deepEqual(JSON.parse(init.body), { automatic: false });
+    return fail ? Response.json({ error: "更新请求格式无效" }, { status: 400 }) : Response.json({ status: "current", installedVersion: "0.1.1", runningVersion: "0.1.1", latest: null });
+  } });
+  await ctl.check();
+  assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); assert.equal(ctl.getSnapshot().status, "error");
+  assert.equal(ctl.getSnapshot().operation, "check"); assert.equal(ctl.getSnapshot().latest, null); assert.equal(ctl.getSnapshot().open, true);
+  fail = false; await ctl.check(); assert.equal(ctl.getSnapshot().status, "current"); assert.equal(ctl.getSnapshot().error, null);
+  ctl.stop();
+});
+
+test("empty, non-JSON and malformed update responses produce readable errors without losing the known version", async () => {
+  const client = await loadClient();
+  for (const [makeResponse, expected] of [
+    [() => Response.json(null, { status: 400 }), "更新请求失败（HTTP 400）"],
+    [() => new Response("", { status: 503 }), "更新请求失败（HTTP 503）"],
+    [() => new Response("<html>unavailable</html>", { status: 502 }), "更新请求失败（HTTP 502）"],
+    [() => Response.json(null), "更新状态格式无效"],
+    [() => Response.json({ status: "unknown" }), "更新状态格式无效"],
+    [() => new Response("not json"), "更新状态格式无效"],
+  ]) {
+    const ctl = client.createUpdateController({ fetcher: async (_url, init) => init.method === "GET"
+      ? Response.json({ status: "current", installedVersion: "0.1.1" }) : makeResponse() });
+    await ctl.check(); assert.equal(ctl.getSnapshot().error, expected); assert.equal(ctl.getSnapshot().installedVersion, "0.1.1"); ctl.stop();
+  }
 });
