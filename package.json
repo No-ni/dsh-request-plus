@@ -1,7 +1,7 @@
 {
   "name": "dsh-request-plus",
-  "version": "0.1.6",
-  "description": "DSH 请求增强：上传请求压缩、模型上限锁、图片预算与原生图片自动退役。",
+  "version": "0.1.7",
+  "description": "DSH 请求增强：上传请求压缩、原生会话缓存键、模型上限锁与图片优化。",
   "type": "module",
   "license": "MIT",
   "main": "lib/index.js",
@@ -38,7 +38,7 @@
   ],
   "meta": {
     "title": "DSH 请求增强",
-    "description": "上传请求压缩、模型上限锁、图片预算与自动退役管理。"
+    "description": "上传请求压缩、原生会话缓存键、模型上限锁与图片优化。"
   },
   "dsh": {
     "bundle": {

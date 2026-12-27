@@ -15,6 +15,7 @@ import { IMAGE_DEFAULTS, plainConfig, imageConfig, imageOptimizationMode } from 
 import { installImageOffloadBatching, installIdleImageOffload } from "../lib/image-offload.js";
 import { imageBudgetOps } from "../lib/image-budget.js";
 import { runModelLimitsHostChecks } from "./model-limits-host.mjs";
+import { runNativeCacheHostChecks } from "./native-cache-host.mjs";
 
 const at = process.argv.indexOf("--host-modules");
 const supplied = at < 0 ? process.env.DSH_HOST_MODULES : process.argv[at + 1];
@@ -544,8 +545,11 @@ try {
   // HMR uses unreferenced timers; keep the standalone check alive and bound a stalled service.
   let modelDeadline;
   try {
-    await Promise.race([runModelLimitsHostChecks({ task, contexts, ok }), new Promise((_, reject) => {
-      modelDeadline = setTimeout(() => reject(new Error("model host checks timed out after 45 seconds")), 45000);
+    await Promise.race([(async () => {
+      await runModelLimitsHostChecks({ task, contexts, ok });
+      await runNativeCacheHostChecks({ task, contexts, ok });
+    })(), new Promise((_, reject) => {
+      modelDeadline = setTimeout(() => reject(new Error("model/native-cache host checks timed out after 45 seconds")), 45000);
     })]);
   } finally { clearTimeout(modelDeadline); }
   console.log("request plus host: " + checks + " checks passed (actual DSH " + manifest.version + ")");

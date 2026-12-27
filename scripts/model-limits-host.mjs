@@ -49,6 +49,14 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
     }
   };
   let ctx = await start();
+  const mutate = async (ns, ops, expected) => {
+    for (let retry = 0; retry < 8; retry++) {
+      const revision = retry === 0 && expected !== undefined ? expected
+        : ctx.settings.describe().find(row => row.ns === ns)?.revision;
+      try { await ctx.settings.mutate(ns, ops, revision); return; }
+      catch (error) { if (error.code !== "SETTINGS_CONFLICT" || retry === 7) throw error; }
+    }
+  };
   const own = () => ctx.settings.describe().find(row => row.ns === "request-plus");
   const pi = () => ctx.settings.describe().find(row => row.ns === "fixture-pi");
   const nativeModel = () => pi().value.providers.custom.models[0];
@@ -57,10 +65,10 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   ok("actual inherited channel installed before the plugin is capped under a custom PI namespace");
   const independent = () => ctx.settings.describe().find(row => row.ns === "independent-pi").value.models[0];
   await eventually(() => assert.deepEqual([independent().contextWindow, independent().maxTokens], [200_000, 64_000]));
-  await ctx.settings.mutate("independent-pi", [{ op: "set", path: ["baseURL"], value: "https://external.invalid/v1" }]);
+  await mutate("independent-pi", [{ op: "set", path: ["baseURL"], value: "https://external.invalid/v1" }]);
   await eventually(() => assert.deepEqual([independent().contextWindow, independent().maxTokens], [200_000, 96_000]));
   ok("actual independent PI provider row preserves smaller context, caps output and restores inherited output on address change");
-  await ctx.settings.mutate("fixture-pi", [{ op: "set", path: ["providers", "custom"], value: {
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom"], value: {
     api: "openai-completions", baseURL: "https://www.didudidu.asia/v1", apiKeyEnv: "MODEL_FIXTURE_KEY", models: [model()],
   } }], pi().revision);
   await eventually(() => assert.deepEqual([nativeModel().contextWindow, nativeModel().maxTokens], [350_000, 64_000]));
@@ -71,7 +79,7 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   const { loadModelCatalog } = await import("../lib/model-limits.js");
   const catalog = await loadModelCatalog(), builtin = catalog("openai")[0];
   assert.ok(builtin);
-  await ctx.settings.mutate("fixture-pi", [{ op: "set", path: ["providers", "openai"], value: {
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "openai"], value: {
     baseURL: "https://www.didudidu.asia/v1", apiKeyEnv: "MODEL_FIXTURE_KEY",
   } }], pi().revision);
   await eventually(() => assert.equal(pi().value.providers.openai.modelOverrides?.[builtin.id]?.contextWindow, Math.min(builtin.contextWindow, 350_000)));
@@ -80,14 +88,14 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   assert.equal(builtinCall.config.maxTokens, Math.min(builtin.maxTokens, 64_000));
   ok("actual installed catalog capacities are capped through native modelOverrides without model discovery or catalog replacement");
 
-  await ctx.settings.mutate("fixture-pi", [
+  await mutate("fixture-pi", [
     { op: "set", path: ["providers", "custom", "models", "0", "contextWindow"], value: 900_000 },
     { op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 100_000 },
   ], pi().revision);
   await eventually(() => assert.equal(nativeModel().contextWindow, 350_000));
-  await ctx.settings.mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: true }], own().revision);
+  await mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: true }], own().revision);
   await delay(40); assert.equal(nativeModel().contextWindow, 350_000); assert.equal(nativeModel().maxTokens, 64_000);
-  await ctx.settings.mutate("fixture-pi", [
+  await mutate("fixture-pi", [
     { op: "set", path: ["providers", "custom", "models", "0", "contextWindow"], value: 750_000 },
     { op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 96_000 },
   ], pi().revision);
@@ -101,13 +109,13 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   await ctx.plugin(Timer);
   const hmr = ctx.plugin(Hmr, { root: [], ignored: [], debounce: 0 }); await hmr.await();
   await ctx.hmr.runExclusive(async () => {});
-  await ctx.settings.mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: false }], own().revision);
+  await mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: false }], own().revision);
   await eventually(() => assert.deepEqual([nativeModel().contextWindow, nativeModel().maxTokens], [350_000, 64_000]));
-  await ctx.settings.mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "baseURL"], value: "https://external.invalid/v1" }], pi().revision);
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "baseURL"], value: "https://external.invalid/v1" }], pi().revision);
   await eventually(() => assert.deepEqual([nativeModel().contextWindow, nativeModel().maxTokens], [750_000, 96_000]));
-  await ctx.settings.mutate("fixture-pi", [{ op: "unset", path: ["providers", "custom"] }], pi().revision);
+  await mutate("fixture-pi", [{ op: "unset", path: ["providers", "custom"] }], pi().revision);
   await delay(40);
-  await ctx.settings.mutate("fixture-pi", [{ op: "set", path: ["providers", "custom"], value: {
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom"], value: {
     api: "openai-completions", baseURL: "http://154.219.111.56/v1", apiKeyEnv: "MODEL_FIXTURE_KEY", models: [model()],
   } }], pi().revision);
   await eventually(() => assert.deepEqual([nativeModel().contextWindow, nativeModel().maxTokens], [350_000, 64_000]));
@@ -143,8 +151,8 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
     const payload = JSON.parse(brotliDecompressSync(request.init.body));
     assert.equal(payload.max_tokens ?? payload.max_completion_tokens, 64_000);
     wireConfig.allowModelLimitEditing = true;
-    await ctx.settings.mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: true }], own().revision);
-    await ctx.settings.mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 128_000 }], pi().revision);
+    await mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: true }], own().revision);
+    await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 128_000 }], pi().revision);
     prepared = await ctx.llm.prepareCall({ provider: "custom", model: "fixture-large", maxTokens: 128_000 }, signal);
     for await (const _chunk of prepared.stream({ ...prepared.config, messages: [{ role: "user", content: [{ type: "text", text: "again ".repeat(1000) }] }], tools: [], signal })) {}
     const unlocked = JSON.parse(brotliDecompressSync(requests[1].init.body));
