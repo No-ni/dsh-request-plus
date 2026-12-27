@@ -161,10 +161,10 @@ test("a failed recheck clears the previous offer and cannot install stale releas
   await assert.rejects(updater.install(first.latest), /信息已变化/); assert.equal(installs, 0);
 });
 
-async function loadClient() {
+async function loadClient(React = {}) {
   let client;
   vm.runInNewContext(await readFile(new URL("../lib/client.js", import.meta.url), "utf8"), {
-    window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => ({})); } } }, URL, AbortController, setTimeout, clearTimeout,
+    window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } }, URL, AbortController, setTimeout, clearTimeout,
   });
   return client;
 }
@@ -231,9 +231,47 @@ test("restart is user-triggered, single-flight and keeps completion open after c
     runningVersion: current.version, restartRequired: true, completionPending: true }) });
   await ctl.restart(); assert.equal(restarts, 0); ctl.start(); for (let i = 0; i < 5; i++) await tick(); assert.equal(restarts, 0);
   const pending = ctl.restart(); await ctl.restart(); assert.equal(restarts, 1); assert.equal(ctl.getSnapshot().restarting, true);
-  ctl.close(); assert.equal(ctl.getSnapshot().open, true); release(); await pending;
+  ctl.close(); assert.equal(ctl.getSnapshot().open, false); release(); await pending;
   assert.equal(ctl.getSnapshot().open, true); assert.equal(ctl.getSnapshot().restarting, false);
   fail = true; await ctl.restart(); assert.match(ctl.getSnapshot().restartError, /手动退出/); assert.equal(ctl.getSnapshot().open, true); ctl.stop();
+});
+test("update dialogs separate offer, live progress and completion, with two clear actions and collapsed verification", async () => {
+  const React = { Modal: "Modal", Fragment: "Fragment", createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useSyncExternalStore: (_subscribe, read) => read(), useState: () => ["", () => {}], useEffect: () => {} };
+  const client = await loadClient(React), latest = metadata(tarPackage(files()));
+  const render = state => client.UpdateOverlay({ ctl: { subscribe() {}, getSnapshot: () => state, close() {}, install() {}, restart() {}, check() {} } });
+  const walk = node => !node || typeof node !== "object" ? [] : [node, ...(node.children ?? []).flat(Infinity).flatMap(walk)];
+  const text = node => typeof node === "string" ? node : (node?.children ?? []).flat(Infinity).map(text).join("");
+  const state = { open: true, status: "available", latest, installedVersion: current.version, supported: true, compatible: true };
+  const offer = walk(render(state)), offerDialog = offer.find(node => node.type === "Modal");
+  assert.equal(offerDialog.props.open, true); assert.equal(offerDialog.props.key, "offer");
+  assert.equal(offer.find(node => node.type === "details").props.open, undefined);
+  assert.deepEqual(offer.filter(node => node.type === "footer").flatMap(walk).filter(node => node.type === "button").map(text), ["稍后提醒", "立即更新"]);
+  const progress = walk(render({ ...state, status: "downloading", receivedBytes: latest.size / 2 }));
+  assert.equal(progress.find(node => node.type === "Modal").props.key, "progress");
+  assert.equal(progress.find(node => node.props.role === "progressbar").props["aria-valuenow"], 50);
+  assert.equal(progress.filter(node => node.type === "footer").flatMap(walk).filter(node => node.type === "button").length, 0);
+  const done = walk(render({ ...state, status: "current", completion: true, restartRequired: true, canRestart: true, runningVersion: current.version, installedVersion: next.version }));
+  assert.equal(done.find(node => node.type === "Modal").props.key, "complete");
+  assert.equal(done.find(node => node.type === "Modal").props.open, true);
+  assert.equal(done.some(node => node.type === "details"), false);
+  assert.deepEqual(done.filter(node => node.type === "footer").flatMap(walk).filter(node => node.type === "button").map(text), ["稍后重启", "现在重启"]);
+  assert.equal(walk(render({ ...state, status: "current" })).find(node => node.type === "Modal").props.open, false);
+});
+test("live verification has indeterminate progress, install failures retain retry and no native bridge explains manual restart", async () => {
+  const React = { Modal: "Modal", Fragment: "Fragment", createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useSyncExternalStore: (_subscribe, read) => read(), useState: () => ["", () => {}], useEffect: () => {} };
+  const client = await loadClient(React), latest = metadata(tarPackage(files()));
+  const walk = node => !node || typeof node !== "object" ? [] : [node, ...(node.children ?? []).flat(Infinity).flatMap(walk)];
+  const state = { open: true, status: "verifying", latest };
+  const render = state => client.UpdateOverlay({ ctl: { subscribe() {}, getSnapshot: () => state, close() {}, install() {}, restart() {}, check() {} } });
+  assert.equal(walk(render(state)).find(node => node.props.role === "progressbar").props["aria-valuenow"], undefined);
+  const failed = walk(render({ ...state, status: "error", error: "校验失败" }));
+  assert.equal(failed.find(node => node.props.role === "alert").children[0], "校验失败");
+  assert.equal(failed.find(node => node.type === "button" && node.children[0] === "重新检查").props.disabled, false);
+  const done = walk(render({ ...state, status: "installed", completion: true, restartRequired: true, canRestart: false }));
+  assert.equal(done.find(node => node.type === "button" && node.children[0] === "现在重启").props.disabled, true);
+  assert.equal(done.some(node => node.type === "p" && node.children.some(child => typeof child === "string" && child.includes("手动退出"))), true);
 });
 test("current release stays inline on startup and repeated manual checks, including pending restart", async () => {
   const client = await loadClient();
