@@ -32,8 +32,10 @@ function loadClient(React = {}) {
 const image = id => ({ type: "image", attachment: { attachmentId: id } });
 function session(events = []) {
   const raw = structuredClone(events), projected = new Map(), records = [];
+  if (raw[0]?.seq !== 0) raw.unshift({ seq: 0, type: "fixture/header", data: {} });
   return { surface: { nodes: raw.filter(event => ["user/message", "tool/result", "assistant/message"].includes(event.type)).map(event => event.seq) }, records,
     eventAt: seq => raw.find(event => event.seq === seq), snapshotEvents: () => structuredClone(raw),
+    get seq() { return raw.length; }, readEvents: async (from = 0, until = raw.length) => structuredClone(raw.slice(from, until)),
     deriveEventMessage(event) { return projected.get(event.seq) ?? (event.type === "tool/result" ? event.data.message : event.data); },
     append(type, data) {
       assert.equal(type, "image/offload");
@@ -43,11 +45,11 @@ function session(events = []) {
         for (const index of target.imageIndexes) { assert.notEqual(images[index].offloaded, true); images[index].offloaded = true; }
         projected.set(target.seq, message);
       }
-      const event = { seq: raw.length + 1, type, data: structuredClone(data) };
+      const event = { seq: raw.length, type, data: structuredClone(data) };
       raw.push(event); records.push(event);
     },
     add(type, data) {
-      const event = { seq: raw.length + 1, type, data: structuredClone(data) }; raw.push(event);
+      const event = { seq: raw.length, type, data: structuredClone(data) }; raw.push(event);
       if (["user/message", "tool/result", "assistant/message"].includes(type)) this.surface.nodes.push(event.seq);
     },
   };
@@ -118,6 +120,31 @@ test("managed fetch generations dispose in either order without reactivating an 
     await second.stop(); assert.equal(globalThis.fetch, base);
   } finally { globalThis.fetch = previous; }
 });
+test("compression keeps external fetch wrappers before and after HMR and restores them in either disposal order", async () => {
+  const original = globalThis.fetch;
+  for (const oldFirst of [true, false]) {
+    const requests = [], calls = [], first = context(), second = context();
+    const base = async function (input, init) { requests.push({ input, init, receiver: this }); return new Response("ok"); };
+    const before = function (input, init) { calls.push("before"); return base.call(this, input, init); };
+    globalThis.fetch = before;
+    const config = { providers: { fixture: { enabled: true, encoding: "gzip", minBytes: 1 } } };
+    const route = { provider: "fixture", settingsNs: "fixture", settingsPath: [] };
+    for (const ctx of [first, second]) { const get = ctx.get; ctx.get = name => name === "settings" ? { describe: () => [{ ns: "fixture", value: { baseURL: "https://fixture.invalid/v1" } }] }
+      : name === "llm" ? { listConfigurableProviders: () => [route] } : get(name); }
+    try {
+      installCompression(first, config);
+      const inner = globalThis.fetch, after = function (input, init) { calls.push("after"); return inner.call(this, input, init); };
+      globalThis.fetch = after; installCompression(second, config);
+      const body = JSON.stringify({ model: "fixture", content: "repeat ".repeat(300) }), init = Object.freeze({ method: "POST", headers: Object.freeze({ "content-type": "application/json", "x-fixture": "unchanged" }), body });
+      const send = async () => { const response = await fetch("https://fixture.invalid/v1/chat/completions", init); assert.equal(await response.text(), "ok");
+        const actual = requests.at(-1).init; assert.equal(readHeader(actual.headers, "content-encoding"), "gzip"); assert.equal(gunzipSync(actual.body).toString(), body); assert.equal(readHeader(actual.headers, "x-fixture"), "unchanged"); };
+      await send(); assert.deepEqual(calls, ["after", "before"]); assert.equal(init.body, body);
+      await (oldFirst ? first : second).stop(); calls.length = 0; await send(); assert.deepEqual(calls, ["after", "before"]);
+      await (oldFirst ? second : first).stop(); assert.equal(globalThis.fetch, after);
+      calls.length = 0; await fetch("https://fixture.invalid/upload", init); assert.deepEqual(calls, ["after", "before"]); assert.equal(requests.at(-1).init, init);
+    } finally { await first.stop(); await second.stop(); globalThis.fetch = original; }
+  }
+});
 test("batch retirement uses occurrence order, nested tool images and a single durable decision", async () => {
   const ctx = context(); installImageOffloadBatching(ctx, () => ({ ...IMAGE_DEFAULTS, imageOffloadCountQuantum: 15 }));
   const value = session();
@@ -125,9 +152,9 @@ test("batch retirement uses occurrence order, nested tool images and a single du
   const failure = budgetFailure(1);
   assert.deepEqual(await ctx.listeners.get("agent/request-error")({ agent: { session: value }, failure }, () => assert.fail()), { kind: "retry" });
   assert.equal(value.records.length, 1); assert.equal(targetCount(value.records[0].data.targets), 15);
-  assert.equal(failure.offloadImages, 1); assert.equal(targetCount(imageTargets(value, value.surface.nodes)), 3);
+  assert.equal(failure.offloadImages, 1); assert.equal(targetCount(await imageTargets(value, value.surface.nodes)), 3);
   const nested = session(); nested.add("tool/result", { message: { content: [{ type: "tool-result", content: [image("a"), image("b")] }] } });
-  assert.deepEqual(imageTargets(nested, nested.surface.nodes), [{ seq: 1, imageIndexes: [0, 1] }]);
+  assert.deepEqual(await imageTargets(nested, nested.surface.nodes), [{ seq: 1, imageIndexes: [0, 1] }]);
   await ctx.stop();
 });
 test("batch cancellation, invalid quantum, unknown failures and disposal delegate", async () => {
@@ -154,7 +181,7 @@ test("14-image batches retire short histories and keep the latest two of sixteen
       assert.deepEqual(await recover({ agent: { session: value }, failure: budgetFailure(1) }, () => assert.fail()), { kind: "retry" });
       assert.equal(value.records.length, 1);
       assert.equal(targetCount(value.records[0].data.targets), Math.min(14, count));
-      const remaining = imageTargets(value, value.surface.nodes);
+      const remaining = await imageTargets(value, value.surface.nodes);
       assert.equal(targetCount(remaining), Math.max(0, count - 14));
       if (count === 16) assert.deepEqual(remaining.map(target => target.seq), [15, 16]);
     }
@@ -173,23 +200,23 @@ test("batch recovery leaves request counting and unrelated failures to the host"
     assert.equal(delegated, 1); assert.equal(value.records.length, 0);
   } finally { await ctx.stop(); }
 });
-test("idle rule resets on new image reads and counts completed logical steps across turns", () => {
+test("idle rule resets on new image reads and counts completed logical steps across turns", async () => {
   const value = session(); closedStep(value, 1, true);
-  closedStep(value, 2); assert.equal(imageIdleDecision(value, 2).length, 0);
-  closedStep(value, 3); assert.equal(targetCount(imageIdleDecision(value, 2)), 1);
-  closedStep(value, 4, true); assert.equal(imageIdleDecision(value, 2).length, 0);
+  closedStep(value, 2); assert.equal((await imageIdleDecision(value, 2)).length, 0);
+  closedStep(value, 3); assert.equal(targetCount(await imageIdleDecision(value, 2)), 1);
+  closedStep(value, 4, true); assert.equal((await imageIdleDecision(value, 2)).length, 0);
   closedStep(value, 1, false, 2); closedStep(value, 2, false, 2);
-  assert.equal(targetCount(imageIdleDecision(value, 2)), 2);
-  assert.equal(imageIdleDecision(value, 2, [{ content: [image("new-user-image")] }]).length, 0);
-  const cold = session(value.snapshotEvents()); assert.deepEqual(imageIdleDecision(cold, 2), imageIdleDecision(value, 2));
+  assert.equal(targetCount(await imageIdleDecision(value, 2)), 2);
+  assert.equal((await imageIdleDecision(value, 2, [{ content: [image("new-user-image")] }])).length, 0);
+  const cold = session(value.snapshotEvents()); assert.deepEqual(await imageIdleDecision(cold, 2), await imageIdleDecision(value, 2));
 });
-test("historical re-serialization and HTTP retries do not create image activity or spend steps", () => {
+test("historical re-serialization and HTTP retries do not create image activity or spend steps", async () => {
   const value = session(); closedStep(value, 1, true); closedStep(value, 2);
   value.add("llm/retry", {}); value.add("step/end", { turn: 1, step: 2 });
-  assert.equal(imageIdleDecision(value, 2).length, 0);
+  assert.equal((await imageIdleDecision(value, 2)).length, 0);
   for (let index = 0; index < 5; index++) value.surface.nodes.map(seq => value.deriveEventMessage(value.eventAt(seq)));
-  closedStep(value, 3); assert.equal(imageIdleDecision(value, 2).length, 1);
-  assert.equal(imageIdleDecision({ snapshotEvents() { assert.fail(); } }, 0).length, 0);
+  closedStep(value, 3); assert.equal((await imageIdleDecision(value, 2)).length, 1);
+  assert.equal((await imageIdleDecision({ readEvents() { assert.fail(); } }, 0)).length, 0);
 });
 test("pre-step retirement is native, once-only, and skips new images, rejection and cancellation", async () => {
   const ctx = context(); installIdleImageOffload(ctx, () => ({ ...IMAGE_DEFAULTS, imageIdleSteps: 2 }));
@@ -217,11 +244,11 @@ test("eight idle steps retire every image independently of the 14-image batch", 
     await handle({ agent: { session: value } }, async () => enter);
     assert.equal(value.records.length, 0, "seven idle steps must keep the images");
     closedStep(value, 9);
-    assert.equal(targetCount(imageIdleDecision(session(value.snapshotEvents()), 8)), 20);
+    assert.equal(targetCount(await imageIdleDecision(session(value.snapshotEvents()), 8)), 20);
     assert.equal(await handle({ agent: { session: value } }, async () => enter), enter);
     assert.equal(value.records.length, 1);
     assert.equal(targetCount(value.records[0].data.targets), 20);
-    assert.equal(targetCount(imageTargets(value, value.surface.nodes)), 0);
+    assert.equal(targetCount(await imageTargets(value, value.surface.nodes)), 0);
     await handle({ agent: { session: value } }, async () => enter);
     assert.equal(value.records.length, 1);
   } finally { await ctx.stop(); }

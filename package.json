@@ -1,6 +1,6 @@
 {
   "name": "dsh-request-plus",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "DSH 请求增强：上传请求压缩、原生会话缓存键、模型上限锁与图片优化。",
   "type": "module",
   "license": "MIT",
@@ -14,7 +14,6 @@
     "lib",
     "dsh.bundle.patch.yml",
     "CHANGELOG.md",
-    "README.md",
     "LICENSE"
   ],
   "engines": {

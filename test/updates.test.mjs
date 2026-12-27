@@ -44,7 +44,7 @@ test("manifest trusts only bounded fields, same-origin HTTPS archive and valid s
 test("archive rejects corrupted hashes, private files, traversal, duplicate entries, links and changed dependencies", () => {
   const bytes = tarPackage(files()); assert.equal(unpackPackage(bytes, request(bytes).release, current).manifest.version, next.version);
   assert.throws(() => unpackPackage(Buffer.from(bytes).fill(1, 0, 1), request(bytes).release, current), /SHA-256/);
-  for (const extra of ["AGENTS.md", "docs/private.md", "lib/../../outside", "lib/.env"]) {
+  for (const extra of ["README.md", "AGENTS.md", "docs/private.md", "lib/../../outside", "lib/.env"]) {
     const entries = files(); entries.set(extra, "private"); const bad = tarPackage(entries); assert.throws(() => unpackPackage(bad, request(bad).release, current));
   }
   for (const patch of [{ name: "other" }, { version: "0.1.2" }, { dependencies: { newDependency: "*" } }, { scripts: { postinstall: "bad" } }, { main: "bad.js" }]) {
@@ -133,7 +133,7 @@ test("release pack is reproducible, includes runtime only and binds the actual s
   const root = new URL("../", import.meta.url).pathname, options = { root, out, repository: "No-ni/dsh-request-plus", commit: "a".repeat(40), publishedAt: "2026-12-27T00:00:00Z" };
   const a = await buildRelease(options), b = await buildRelease(options); assert.equal(a.release.sha256, b.release.sha256);
   const unpacked = unpackPackage(a.bytes, a.release, manifest);
-  assert.equal([...unpacked.files.keys()].some(path => /^(docs|test|scripts|AGENT|\.agents)/.test(path)), false);
+  assert.equal([...unpacked.files.keys()].some(path => /^(README\.md|docs|test|scripts|AGENT|\.agents)/.test(path)), false);
   assert.equal(a.release.github.commit, options.commit);
 });
 
@@ -168,6 +168,56 @@ async function loadClient(React = {}) {
   });
   return client;
 }
+test("a manual offer after a current startup is acknowledged once and stays closed after a full renderer reload", async t => {
+  const local = await fixture(t), bytes = tarPackage(files()); let available = false, acknowledgements = 0;
+  const updater = createUpdater({ ...local, runningManifest: current, hostVersion: "0.3.0-rc.3",
+    fetcher: async () => Response.json({ ...metadata(bytes), version: available ? next.version : current.version }) });
+  const routes = updateRoutes(updater), fetcher = async (path, init) => {
+    if (path.endsWith("/ack")) acknowledgements++;
+    return routes.find(route => route.path === path).fetch(new Request("https://fixture.invalid" + path, init));
+  };
+  const settle = async check => { for (let count = 0; count < 200; count++) { try { await check(); return; } catch (error) { if (count === 199) throw error; } await tick(); } };
+  const first = (await loadClient()).createUpdateController({ fetcher }); first.start();
+  await settle(() => assert.equal(first.getSnapshot().status, "current")); assert.equal(first.getSnapshot().open, false); assert.equal(acknowledgements, 0);
+  available = true; await first.check(); assert.equal(first.getSnapshot().open, true); first.close();
+  await settle(async () => assert.equal((await updater.check({ automatic: true })).prompt, false)); assert.equal(acknowledgements, 1); first.stop();
+  const reloaded = (await loadClient()).createUpdateController({ fetcher }); reloaded.start();
+  await settle(() => assert.equal(reloaded.getSnapshot().status, "available")); assert.equal(reloaded.getSnapshot().open, false);
+  await reloaded.check(); assert.equal(reloaded.getSnapshot().open, true); reloaded.close(); await tick();
+  assert.equal(acknowledgements, 2, "a new renderer confirms its manual display once while manual reopen remains available"); reloaded.stop();
+});
+test("failed offer acknowledgement retries on close while successful manual reopen does not send another acknowledgement", async () => {
+  const client = await loadClient(); let acknowledgements = 0;
+  const state = { status: "available", bootId: "offer-ack-retry", latest: metadata(tarPackage(files())), prompt: false };
+  const ctl = client.createUpdateController({ fetcher: async path => {
+    if (path.endsWith("/ack") && ++acknowledgements === 1) return Response.json({ error: "temporary failure" }, { status: 503 });
+    return Response.json(state);
+  } });
+  await ctl.check(); for (let count = 0; count < 4; count++) await tick(); assert.equal(acknowledgements, 1);
+  ctl.close(); for (let count = 0; count < 4; count++) await tick(); assert.equal(acknowledgements, 2);
+  await ctl.check(); assert.equal(ctl.getSnapshot().open, true); ctl.close(); await tick(); assert.equal(acknowledgements, 2); ctl.stop();
+});
+
+test("failed automatic offer acknowledgement retries after HMR remount without reopening and suppresses full reload after success", async () => {
+  const client = await loadClient(); let acknowledgements = 0, acknowledged = false;
+  const settle = async check => { for (let count = 0; count < 200; count++) { try { check(); return; } catch (error) { if (count === 199) throw error; } await tick(); } };
+  const state = { status: "available", bootId: "automatic-offer-ack-retry", latest: metadata(tarPackage(files())) };
+  const fetcher = async path => {
+    if (path.endsWith("/ack")) {
+      if (++acknowledgements === 1) return Response.json({ error: "temporary failure" }, { status: 503 });
+      acknowledged = true;
+    }
+    return Response.json({ ...state, prompt: !acknowledged });
+  };
+  const first = client.createUpdateController({ fetcher }); first.start();
+  await settle(() => assert.equal(acknowledgements, 1)); assert.equal(first.getSnapshot().open, true); first.stop();
+  const remounted = client.createUpdateController({ fetcher }); remounted.start();
+  await settle(() => assert.equal(acknowledgements, 2));
+  assert.equal(remounted.getSnapshot().open, false); remounted.stop();
+  const freshClient = await loadClient(), reloaded = freshClient.createUpdateController({ fetcher }); reloaded.start();
+  await settle(() => assert.equal(reloaded.getSnapshot().status, "available"));
+  assert.equal(reloaded.getSnapshot().open, false); assert.equal(acknowledgements, 2); reloaded.stop();
+});
 test("completed installation stays pending until the exact boot/version is acknowledged and a cold restart clears it", async t => {
   const local = await fixture(t), bytes = tarPackage(files());
   const updater = createUpdater({ ...local, runningManifest: current, hostVersion: "0.3.0-rc.3",

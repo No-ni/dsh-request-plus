@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { installNativeCache, nativeCacheFields, nativeCacheConfig } from "../lib/native-cache.js";
+import { installNativeCache, nativeCacheFields } from "../lib/native-cache.js";
+import { withBackupLock } from "../lib/backup-store.js";
 
 const owned = "https://www.didudidu.asia/v1";
 const model = id => ({ id, compat: { supportsStrictMode: false } });
@@ -44,7 +45,7 @@ function harness(providers = {}, builtins = []) {
       ? [{ provider: state.independent.provider, settingsNs: "independent", settingsPath: [] }]
       : Object.keys(state.providers).map(provider => ({ provider, settingsNs: "custom-pi", settingsPath: ["providers", provider] })) },
   };
-  const install = () => {
+  const install = (options = {}) => {
     const stops = [], listeners = [];
     const ctx = { [Symbol.for("cordis.root")]: { fiber: state.rootFiber }, get: name => state.available ? services[name] : undefined,
       inject(keys, callback) { if (keys.every(key => services[key])) return callback(ctx); },
@@ -53,9 +54,9 @@ function harness(providers = {}, builtins = []) {
       logger: { warn: message => warnings.push(message) },
       async stop() { for (const [set, callback] of listeners) set.delete(callback); for (const stop of stops.splice(0).reverse()) await stop(); },
     };
-    installNativeCache(ctx, { catalog: async () => () => builtins }); owners.push(ctx); return ctx;
+    installNativeCache(ctx, { catalog: options.catalog ?? (async () => () => builtins) }); owners.push(ctx); return ctx;
   };
-  return { root, state, services, warnings, install, emit,
+  return { root, state, services, warnings, events, install, emit,
     update(change) { change(state); state.revision++; emit("settings/document-updated"); },
     async cleanup() { for (const owner of owners.reverse()) await owner.stop(); rmSync(root, { recursive: true, force: true }); } };
 }
@@ -77,27 +78,37 @@ test("native fields use channel defaults and explicit overrides without creating
   ]);
 });
 
-test("native config waterfall enables first calls without mutating raw settings or other runtimes", () => {
-  const fiber = { runtime: { name: "llm-pi-ai", Config: { dict: { providers: { type: "dict", meta: { volatile: true } } } } } };
-  const raw = { providers: { a: channel({ cacheRetention: "none", models: [{ id: "a", compat: { promptCacheKeyMode: "disabled" } }] }),
-    other: channel({ baseURL: "https://other.invalid" }) } };
-  const before = structuredClone(raw), config = nativeCacheConfig(fiber, raw);
-  assert.equal(config.providers.a.compat.promptCacheKeyMode, "enabled");
-  assert.equal(config.providers.a.cacheRetention, "short");
-  assert.equal(config.providers.a.models[0].compat.promptCacheKeyMode, "enabled");
-  assert.deepEqual(raw, before); assert.deepEqual(config.providers.other, raw.providers.other);
-  assert.equal(nativeCacheConfig({ runtime: { name: "unrelated" } }, raw), raw);
-  assert.equal(nativeCacheConfig(fiber, { __jsExpr: "fixture" }).__jsExpr, "fixture");
-  assert.equal(nativeCacheConfig(fiber, config), config);
-  const inherited = { providers: { a: { baseURL: owned, modelOverrides: { native: { compat: { promptCacheKeyMode: "disabled" } } } } } };
-  assert.equal(nativeCacheConfig(fiber, inherited, () => [{ id: "native", api: "openai-completions" }])
-    .providers.a.modelOverrides.native.compat.promptCacheKeyMode, "enabled");
-  const independent = { runtime: { name: "llm-pi-ai-provider", Config: { dict: {
-    provider: { type: "string", meta: { required: true } },
-    ...Object.fromEntries(["requestImageMaxBytes", "requestImagePixelBudget", "maxRequestImageBytes", "requestImageBudgetCount"]
-      .map(field => [field, { type: "number", meta: { volatile: true } }])),
-  } } } };
-  assert.equal(nativeCacheConfig(independent, { ...channel(), provider: "own" }).compat.promptCacheKeyMode, "enabled");
+test("a pending catalog leaves configuration alone until the Settings writer can persist native switches", async () => {
+  const builtins = [{ id: "native", api: "openai-completions" }];
+  const h = harness({ inherited: { baseURL: owned, compat: { promptCacheKeyMode: "disabled" },
+    modelOverrides: { native: { compat: { promptCacheKeyMode: "disabled" } } } } }, builtins);
+  let release, entered = false; const pending = new Promise(resolve => { release = resolve; });
+  try {
+    const before = structuredClone(h.state.providers);
+    const ctx = h.install({ catalog: () => { entered = true; return pending; } });
+    await eventually(() => assert.equal(entered, true));
+    assert.equal(h.events.has("internal/config"), false);
+    assert.deepEqual(h.state.providers, before); assert.equal(h.state.writes.length, 0);
+    release(() => builtins);
+    await eventually(() => assert.equal(h.state.providers.inherited.compat.promptCacheKeyMode, "enabled"));
+    assert.equal(h.state.providers.inherited.modelOverrides.native.compat.promptCacheKeyMode, "enabled");
+    await ctx.stop(); assert.equal(h.state.providers.inherited.compat.promptCacheKeyMode, "disabled");
+  } finally { release(() => builtins); await h.cleanup(); }
+});
+
+test("catalog or provider failure preserves configuration without a synchronous alternate loader", async () => {
+  const builtins = [{ id: "native", api: "openai-responses" }];
+  for (const catalog of [async () => { throw new Error("catalog unavailable"); },
+    async () => () => { throw new Error("catalog unavailable"); }]) {
+    const h = harness({ inherited: { baseURL: owned, compat: { promptCacheKeyMode: "disabled" } } }, builtins);
+    try {
+      const before = structuredClone(h.state.providers);
+      h.install({ catalog });
+      await eventually(() => assert.ok(h.warnings.some(message => message.includes("catalog unavailable"))));
+      assert.deepEqual(h.state.providers, before); assert.equal(h.state.writes.length, 0);
+      assert.equal(h.events.has("internal/config"), false);
+    } finally { await h.cleanup(); }
+  }
 });
 
 test("late plugin installation enables both owned hosts, fixes none and preserves long and unrelated fields", async () => {
@@ -272,10 +283,32 @@ test("corrupt backup JSON is quarantined and separate profiles keep independent 
   const a = harness({ a: channel({ compat: { promptCacheKeyMode: "auto" } }) }), b = harness({ a: channel({ compat: { promptCacheKeyMode: "disabled" } }) });
   try {
     const first = a.install(); await eventually(() => assert.equal(a.state.providers.a.compat.promptCacheKeyMode, "enabled"));
-    writeFileSync(join(a.root, ".request-plus/settings.native-cache-backup.json"), "{bad json");
+    const file = join(a.root, ".request-plus/settings.native-cache-backup.json");
+    // Corrupt a completed transaction, not a file a concurrent atomic writer is replacing.
+    await withBackupLock(file, () => writeFileSync(file, "{bad json"));
     a.emit("settings/document-updated"); b.install();
     await eventually(() => assert.equal(b.state.providers.a.compat.promptCacheKeyMode, "enabled"));
     await first.stop(); assert.equal(a.state.providers.a.compat.promptCacheKeyMode, "enabled");
+    assert.ok(readdirSync(join(a.root, ".request-plus")).some(name => name.includes(".corrupt-")));
     await b.cleanup(); assert.equal(b.state.providers.a.compat.promptCacheKeyMode, "disabled");
   } finally { await a.cleanup(); await b.cleanup(); }
+});
+test("catalog failure retains native-cache restoration proof and retries without starving explicit supported routes", async () => {
+  const h = harness({ inherited: { api: "openai-completions", baseURL: owned, modelOverrides: {
+    a: { compat: { promptCacheKeyMode: "disabled" } },
+  } } }, [{ id: "a", api: "openai-completions" }]);
+  try {
+    const first = h.install(); await eventually(() => assert.equal(h.state.providers.inherited.modelOverrides.a.compat.promptCacheKeyMode, "enabled"));
+    h.state.available = false; await first.stop(); h.state.available = true;
+    let calls = 0;
+    const second = h.install({ catalog: async () => { calls++; throw new Error("catalog unavailable"); } });
+    await eventually(() => assert.ok(h.warnings.some(message => message.includes("catalog unavailable"))));
+    h.update(state => { state.providers.later = channel({ compat: { promptCacheKeyMode: "disabled" } }); });
+    await eventually(() => assert.equal(h.state.providers.later.compat.promptCacheKeyMode, "enabled"));
+    await eventually(() => assert.ok(calls >= 2));
+    const saved = JSON.parse(readFileSync(join(h.root, ".request-plus/settings.native-cache-backup.json")));
+    assert.ok(saved.entries.some(entry => entry.provider === "inherited" && entry.source === "modelOverrides"));
+    await second.stop(); assert.equal(h.state.providers.inherited.modelOverrides.a.compat.promptCacheKeyMode, "disabled");
+    assert.equal(h.state.providers.later.compat.promptCacheKeyMode, "disabled");
+  } finally { await h.cleanup(); }
 });

@@ -3,8 +3,9 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { brotliDecompressSync } from "node:zlib";
+import { IMAGE_DEFAULTS } from "../lib/config.js";
 
-export async function runModelLimitsHostChecks({ task, contexts, ok }) {
+export async function runModelLimitsHostChecks({ task, contexts, ok, progress = () => {} }) {
   const { boot, initProfile, readProfilePatches } = await import("@deepseek-ai/dsh-app-boot");
   const { default: ConfigEditor } = await import("@deepseek-ai/dsh-config-editor");
   const { default: Settings } = await import("@deepseek-ai/dsh-settings");
@@ -48,6 +49,7 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
       await delay(10);
     }
   };
+  progress("boot isolated profile");
   let ctx = await start();
   const mutate = async (ns, ops, expected) => {
     for (let retry = 0; retry < 8; retry++) {
@@ -63,6 +65,11 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   assert.equal(own().value.allowModelLimitEditing, false);
   await eventually(() => assert.deepEqual([pi().value.providers.inherited.models[0].contextWindow, pi().value.providers.inherited.models[0].maxTokens], [350_000, 64_000]));
   ok("actual inherited channel installed before the plugin is capped under a custom PI namespace");
+  const imageFields = ["requestImageMaxBytes", "requestImagePixelBudget", "maxRequestImageBytes", "maxRequestImages", "imageOffloadCountQuantum", "requestImageBudgetCount"];
+  const imageDefaults = { ...IMAGE_DEFAULTS, requestImageBudgetCount: IMAGE_DEFAULTS.maxRequestImages };
+  await eventually(() => assert.deepEqual(Object.fromEntries(imageFields.map(field => [field, pi().value.providers.inherited[field]])),
+    Object.fromEntries(imageFields.map(field => [field, imageDefaults[field]]))));
+  ok("actual custom PI namespace also receives the six-field image budget through the loaded dict schema");
   const independent = () => ctx.settings.describe().find(row => row.ns === "independent-pi").value.models[0];
   await eventually(() => assert.deepEqual([independent().contextWindow, independent().maxTokens], [200_000, 64_000]));
   await mutate("independent-pi", [{ op: "set", path: ["baseURL"], value: "https://external.invalid/v1" }]);
@@ -88,6 +95,19 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   assert.equal(builtinCall.config.maxTokens, Math.min(builtin.maxTokens, 64_000));
   ok("actual installed catalog capacities are capped through native modelOverrides without model discovery or catalog replacement");
 
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "tiny"], value: {
+    api: "openai-completions", baseURL: "https://www.didudidu.asia/v1", models: [{ id: "tiny", contextWindow: 20_000, maxTokens: 4_000 }],
+  } }], pi().revision);
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 32_000 }], pi().revision);
+  await delay(40);
+  assert.deepEqual([pi().value.providers.tiny.models[0].contextWindow, pi().value.providers.tiny.models[0].maxTokens], [20_000, 4_000]);
+  prepared = await ctx.llm.prepareCall({ provider: "custom", model: "fixture-large" }, new AbortController().signal);
+  assert.equal(prepared.config.maxTokens, 32_000);
+  await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 96_000 }], pi().revision);
+  await eventually(() => assert.equal(nativeModel().maxTokens, 64_000));
+  ok("actual Settings and PI preserve a 4K output in a 20K window and a manual 32K default while capping larger output");
+
+  progress("manual lock edits and cold restart");
   await mutate("fixture-pi", [
     { op: "set", path: ["providers", "custom", "models", "0", "contextWindow"], value: 900_000 },
     { op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 100_000 },
@@ -106,6 +126,7 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   assert.equal(prepared.context.contextWindow, 750_000); assert.equal(prepared.config.maxTokens, 96_000);
   ok("actual settings lock overrides both edits; unlock raises neither value and retains both manual choices across profile restart");
 
+  progress("initialize HMR and relock Settings");
   await ctx.plugin(Timer);
   const hmr = ctx.plugin(Hmr, { root: [], ignored: [], debounce: 0 }); await hmr.await();
   await ctx.hmr.runExclusive(async () => {});
@@ -121,6 +142,7 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   await eventually(() => assert.deepEqual([nativeModel().contextWindow, nativeModel().maxTokens], [350_000, 64_000]));
   ok("real HMR settings transactions relock, restore on address change and enforce a deleted/re-added channel without deadlock");
 
+  progress("native SDK model defaults and br transport");
   const beforeFetch = globalThis.fetch, requests = [];
   globalThis.fetch = async (url, init) => {
     requests.push({ url, init });
@@ -132,15 +154,15 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
   };
   // Installing the compression owner above the isolated transport keeps the SDK/network boundary mocked.
   const { installCompression } = await import("../lib/compression.js");
-  const { installModelLimits } = await import("../lib/model-limits.js");
   const wireConfig = { allowModelLimitEditing: false };
   const wireOwner = await ctx.plugin({ name: "model-wire-fixture", apply(scope) {
-    installCompression(scope, wireConfig, installModelLimits(scope, wireConfig));
+    installCompression(scope, wireConfig);
   } });
   try {
     await delay(40);
     const signal = new AbortController().signal;
-    prepared = await ctx.llm.prepareCall({ provider: "custom", model: "fixture-large", maxTokens: 128_000 }, signal);
+    prepared = await ctx.llm.prepareCall({ provider: "custom", model: "fixture-large" }, signal);
+    assert.equal(prepared.config.maxTokens, 64_000);
     const chunks = [];
     for await (const chunk of prepared.stream(Object.freeze({ ...prepared.config, messages: [{ role: "user", content: [
       { type: "text", text: "isolated actual SDK ".repeat(300) },
@@ -150,14 +172,19 @@ export async function runModelLimitsHostChecks({ task, contexts, ok }) {
     assert.equal(headers.get("content-encoding"), "br");
     const payload = JSON.parse(brotliDecompressSync(request.init.body));
     assert.equal(payload.max_tokens ?? payload.max_completion_tokens, 64_000);
+    prepared = await ctx.llm.prepareCall({ provider: "custom", model: "fixture-large", maxTokens: 32_000 }, signal);
+    for await (const _chunk of prepared.stream({ ...prepared.config, messages: [{ role: "user", content: [{ type: "text", text: "smaller native output ".repeat(300) }] }], tools: [], signal })) {}
+    const smaller = JSON.parse(brotliDecompressSync(requests[1].init.body));
+    assert.equal(smaller.max_tokens ?? smaller.max_completion_tokens, 32_000);
     wireConfig.allowModelLimitEditing = true;
     await mutate("request-plus", [{ op: "set", path: ["allowModelLimitEditing"], value: true }], own().revision);
     await mutate("fixture-pi", [{ op: "set", path: ["providers", "custom", "models", "0", "maxTokens"], value: 128_000 }], pi().revision);
     prepared = await ctx.llm.prepareCall({ provider: "custom", model: "fixture-large", maxTokens: 128_000 }, signal);
     for await (const _chunk of prepared.stream({ ...prepared.config, messages: [{ role: "user", content: [{ type: "text", text: "again ".repeat(1000) }] }], tools: [], signal })) {}
-    const unlocked = JSON.parse(brotliDecompressSync(requests[1].init.body));
+    const unlocked = JSON.parse(brotliDecompressSync(requests[2].init.body));
     assert.equal(unlocked.max_tokens ?? unlocked.max_completion_tokens, 128_000);
-    ok("actual PI/OpenAI SDK sends explicit output capped before br, accepts frozen call input and releases the wire clamp on unlock");
+    ok("actual PI/OpenAI SDK uses the locked 64K model default, preserves smaller native choices and sends the unlocked default through br");
   } finally { await wireOwner.dispose(); globalThis.fetch = beforeFetch; }
+  progress("dispose isolated profile");
   await ctx.fiber.dispose();
 }

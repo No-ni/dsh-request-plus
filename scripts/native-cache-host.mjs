@@ -5,7 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { brotliDecompressSync } from "node:zlib";
 
 /** Actual Loader/Settings/PI/SDK composition with isolated profiles and mock SSE transport. */
-export async function runNativeCacheHostChecks({ task, contexts, ok }) {
+export async function runNativeCacheHostChecks({ task, contexts, ok, progress = () => {} }) {
   const { boot, initProfile, readProfilePatches } = await import("@deepseek-ai/dsh-app-boot");
   const { default: ConfigEditor } = await import("@deepseek-ai/dsh-config-editor");
   const { default: Settings } = await import("@deepseek-ai/dsh-settings");
@@ -100,6 +100,7 @@ export async function runNativeCacheHostChecks({ task, contexts, ok }) {
     assert.ok(!chunks.some(chunk => chunk.type === "finish" && chunk.reason?.kind === "error"), JSON.stringify(chunks.at(-1)));
   };
   try {
+    progress("boot isolated profile and persist native cache configuration");
     await start();
     await eventually(() => assert.equal(provider("inherited").models[0].compat.promptCacheKeyMode, "enabled"));
     assert.equal(provider("inherited").cacheRetention, "short"); assert.equal(provider("inherited").compat.supportsStore, false);
@@ -110,10 +111,12 @@ export async function runNativeCacheHostChecks({ task, contexts, ok }) {
     ok("actual late plugin install persists native channel/model switches and SDK sends sessionId as prompt_cache_key through br");
 
     await mutate("fixture-pi", [{ op: "set", path: ["providers", "late"], value: channel({ cacheRetention: "none" }) }], pi().revision);
+    await eventually(() => assert.equal(pi().user.providers.late.compat?.promptCacheKeyMode, "enabled"));
     await send("late", "first-late-session");
     assert.equal(requests.at(-1).payload.prompt_cache_key, "first-late-session");
-    ok("actual plugin-first channel addition sends the native cache key on its immediate first model request");
+    ok("actual plugin-first channel addition persists native configuration before the SDK sends its cache key");
 
+    progress("concurrent native SDK requests and model changes");
     await Promise.all([send("late", "session-a"), send("late", "session-b")]);
     assert.deepEqual(new Set(requests.slice(-2).map(request => request.payload.prompt_cache_key)), new Set(["session-a", "session-b"]));
     await send("late", "session-a"); assert.equal(requests.at(-1).payload.prompt_cache_key, "session-a");
@@ -124,6 +127,7 @@ export async function runNativeCacheHostChecks({ task, contexts, ok }) {
     ok("actual SDK keeps same-session keys stable, isolates concurrent sessions and owns missing/long-id behavior independent of compression");
 
     await mutate("fixture-pi", [{ op: "set", path: ["providers", "late", "models"], value: [model(), { ...model("new-model"), compat: { promptCacheKeyMode: "disabled" } }] }], pi().revision);
+    await eventually(() => assert.equal(pi().user.providers.late.models.find(model => model.id === "new-model").compat.promptCacheKeyMode, "enabled"));
     await send("late", "new-model-session", "new-model");
     assert.equal(requests.at(-1).payload.prompt_cache_key, "new-model-session");
     await mutate("fixture-pi", [{ op: "set", path: ["providers", "late", "models"], value: [...provider("late").models].reverse() }], pi().revision);
@@ -146,7 +150,9 @@ export async function runNativeCacheHostChecks({ task, contexts, ok }) {
 
     await mutate("fixture-pi", [{ op: "unset", path: ["providers", "late"] }], pi().revision);
     await mutate("fixture-pi", [{ op: "set", path: ["providers", "late"], value: channel({ compat: { promptCacheKeyMode: "auto" } }) }], pi().revision);
+    await eventually(() => assert.equal(pi().user.providers.late.compat.promptCacheKeyMode, "enabled"));
     await send("late", "readded-session"); assert.equal(requests.at(-1).payload.prompt_cache_key, "readded-session");
+    progress("initialize HMR and reconcile deleted/re-added channel");
     await ctx.plugin(Timer); const hmr = ctx.plugin(Hmr, { root: [], ignored: [], debounce: 0 }); await hmr.await();
     await mutate("fixture-pi", [{ op: "set", path: ["providers", "late", "compat", "promptCacheKeyMode"], value: "disabled" }], pi().revision);
     await ctx.hmr.runExclusive(() => ctx.hmr.reconcileProfile());
@@ -159,6 +165,7 @@ export async function runNativeCacheHostChecks({ task, contexts, ok }) {
         assert.equal(pi().user.providers[name].compat.promptCacheKeyMode, "enabled");
       }
     });
+    progress("cold profile restart and restore");
     await ctx.hmr.runExclusive(async () => {});
     await ctx.fiber.dispose(); await start();
     await eventually(() => assert.equal(provider("inherited").compat?.promptCacheKeyMode, "enabled"));
@@ -168,6 +175,28 @@ export async function runNativeCacheHostChecks({ task, contexts, ok }) {
     await ctx.fiber.dispose();
     await eventually(() => assert.equal(JSON.parse(readFileSync(join(dir, ".request-plus", "settings.native-cache-backup.json"), "utf8")).claims.length, 0));
     ok("actual profile cold boot reloads and persists the native optimization with owner-safe disposal");
+
+    progress("persist catalog-inherited configuration through the default asynchronous loader");
+    const { loadModelCatalog } = await import("../lib/model-catalog.js");
+    const builtin = (await loadModelCatalog())("openai").find(model => ["openai-completions", "openai-responses"].includes(model.api));
+    assert.ok(builtin);
+    await start();
+    await mutate("fixture-pi", [{ op: "set", path: ["providers", "openai"], value: {
+      baseURL: "https://www.didudidu.asia/v1", apiKeyEnv: "NATIVE_CACHE_FIXTURE_KEY",
+      compat: { promptCacheKeyMode: "disabled" }, modelOverrides: { [builtin.id]: { compat: { promptCacheKeyMode: "disabled" } } },
+    } }], pi().revision);
+    await eventually(() => {
+      assert.equal(pi().user.providers.openai.compat.promptCacheKeyMode, "enabled");
+      assert.equal(pi().user.providers.openai.modelOverrides[builtin.id].compat.promptCacheKeyMode, "enabled");
+      // Settings persistence can precede the adapter's configuration update.
+      // Inspect the exact RC3 snapshot used by the next prepared SDK request.
+      const active = ctx.llm.registration("openai").adapter.current();
+      assert.equal(active.models.getModel("openai", builtin.id).compat.promptCacheKeyMode, "enabled");
+      assert.notEqual(active.profiles.get("openai").cacheRetention, "none");
+    });
+    await send("openai", "catalog-persisted-session", builtin.id);
+    assert.equal(requests.at(-1).payload.prompt_cache_key, "catalog-persisted-session");
+    ok("actual catalog-inherited Settings configuration enables the native SDK cache key without a config interception hook");
   } finally {
     if (ctx) await ctx.fiber.dispose();
     globalThis.fetch = beforeFetch;

@@ -16,6 +16,7 @@ import { installImageOffloadBatching, installIdleImageOffload } from "../lib/ima
 import { imageBudgetOps } from "../lib/image-budget.js";
 import { runModelLimitsHostChecks } from "./model-limits-host.mjs";
 import { runNativeCacheHostChecks } from "./native-cache-host.mjs";
+import { disposeHostContexts } from "./host-lifecycle.mjs";
 
 const at = process.argv.indexOf("--host-modules");
 const supplied = at < 0 ? process.env.DSH_HOST_MODULES : process.argv[at + 1];
@@ -86,6 +87,9 @@ try {
   function sessionOf(saved) {
     const events = [], messages = new Map(), nodes = [], records = [];
     const session = { surface: { nodes }, events, records,
+      get seq() { return events.length + 1; },
+      readEvents: async (from = 0, until = events.length + 1) =>
+        [{ seq: 0, type: "fixture/header", data: {} }, ...events].slice(from, until),
       eventAt: seq => events[seq - 1],
       deriveEventMessage: event => messages.get(event.seq) ?? (event.type === "user/message" ? event.data : event.data.message),
       append(type, data) {
@@ -240,7 +244,7 @@ try {
   assert.equal(pixelSession.records.length, 0);
   ok("actual PI projects an oversized image into the pixel budget without requesting image retirement");
   const summary = sessionOf(eventsOf(18)), summaryError = budgetError(summary);
-  assert.equal(dispatchSummary(summary, summaryError, summary.surface.nodes.slice().reverse()), true);
+  assert.equal(await dispatchSummary(summary, summaryError, summary.surface.nodes.slice().reverse()), true);
   assert.equal(removed(summary), 15); assert.equal(summary.records.length, 1);
   assert.equal(summary.records[0].data.targets[0].seq, 18);
   ok("the actual compaction summary waterfall uses its supplied source order and one durable batch");
@@ -470,7 +474,9 @@ try {
   try {
     const endpoints = { ownedDomain: "https://www.didudidu.asia/v1/chat/completions",
       ownedAddress: "http://154.219.111.56/v1/chat/completions", external: "https://fixture.invalid/v1/chat/completions" };
-    const body = JSON.stringify({ messages: [{ role: "user", content: "native prepared call ".repeat(2000) }] });
+    const body = JSON.stringify({ messages: [{ role: "user", content: [{ type: "text", text: "native prepared call ".repeat(2000) },
+      { type: "image_url", image_url: { url: "https://fixture.invalid/image-a.png" } },
+      { type: "image_url", image_url: { url: "https://fixture.invalid/image-b.png" } }] }] });
     class WireAdapter extends LlmAdapter {
       async *stream(options) {
         await globalThis.fetch(endpoints[options.provider], { method: "POST", headers: { "content-type": "application/json" }, body,
@@ -505,6 +511,7 @@ try {
       assert.equal(payload.rows[0].provider, Object.keys(endpoints)[index]);
       assert.equal(payload.rows[0].model, "fixture");
       assert.equal(payload.rows[0].originalBytes, Buffer.byteLength(body));
+      assert.equal(payload.rows[0].imageCount, 2);
       assert.equal(payload.rows[0].sentBytes, request.init.body.byteLength);
       assert.equal(payload.rows[0].encoding, encoding);
       assert.equal(payload.rows[0].status, "complete");
@@ -518,7 +525,7 @@ try {
     globalThis.fetch = originalTransport;
   }
   ok("actual RC3 prepared LLM calls retain provider attribution, force br for both owned hosts and preserve external gzip");
-  ok("actual prepared streams attribute each session's compressed size, status, first token and usage through the request API");
+  ok("actual prepared streams attribute each session's image count, compressed size, status, first token and usage through the request API");
 
   const requireHost = createRequire(join(modules, "../package.json"));
   const requireRenderer = rendererModules ? createRequire(join(resolve(rendererModules), "../package.json")) : requireHost;
@@ -534,26 +541,31 @@ try {
   assert.equal((html.match(/type="number"/g) ?? []).length, 0);
   const requestHtml = renderToStaticMarkup(React.createElement(client.RequestTable, { rows: [{
     id: "sample", provider: "fixture", model: "fixture-model", api: "chat/completions", startedAt: 0,
-    originalBytes: 1024, sentBytes: 256, savedPercent: 75, encoding: "gzip", httpStatus: 200, status: "complete",
+    originalBytes: 1024, sentBytes: 256, imageCount: 2, savedPercent: 75, encoding: "gzip", httpStatus: 200, status: "complete",
     firstTokenMs: 30, totalMs: 100, attempts: [{ encoding: "br", sentBytes: 200, httpStatus: 415, headersMs: 20 },
       { encoding: "gzip", sentBytes: 256, httpStatus: 200, headersMs: 30 }],
   }] }));
-  for (const label of ["节省 75.0%", "1.0KB", "256B", "2 次发送", "HTTP 415", "首token", "发送", "服务端", "响应体"]) assert.ok(requestHtml.includes(label), label);
-  assert.equal((requestHtml.match(/<th /g) ?? []).length, 11);
+  for (const label of ["节省 75.0%", "1.0KB", "256B", "2 次发送", "HTTP 415", "首token", "发送", "服务端", "响应体", "图片数"]) assert.ok(requestHtml.includes(label), label);
+  assert.equal((requestHtml.match(/<th /g) ?? []).length, 12);
+  const cells = [...requestHtml.matchAll(/<td\b[^>]*>(.*?)<\/td>/g)].map(match => match[1]);
+  assert.equal(cells.length, 12); assert.equal(cells[9], "2");
   assert.equal(requestHtml.includes("aria-expanded"), false);
   ok("actual React renders the one-page settings layout with collapsed optimization cards without a browser");
-  // HMR uses unreferenced timers; keep the standalone check alive and bound a stalled service.
-  let modelDeadline;
-  try {
-    await Promise.race([(async () => {
-      await runModelLimitsHostChecks({ task, contexts, ok });
-      await runNativeCacheHostChecks({ task, contexts, ok });
-    })(), new Promise((_, reject) => {
-      modelDeadline = setTimeout(() => reject(new Error("model/native-cache host checks timed out after 45 seconds")), 45000);
-    })]);
-  } finally { clearTimeout(modelDeadline); }
-  console.log("request plus host: " + checks + " checks passed (actual DSH " + manifest.version + ")");
+  // Each independent host gets its own deadline and a useful stalled operation.
+  // The referenced timer also keeps HMR's unreferenced timers alive in this CLI.
+  async function hostStage(label, run) {
+    let deadline, operation = "starting", completed = checks;
+    const progress = value => { operation = value; console.log("  RUN " + label + ": " + value); };
+    try {
+      await Promise.race([run({ task, contexts, ok, progress }), new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(new Error(label + " host checks timed out after 45 seconds at " + operation + "; " + (checks - completed) + " checks completed in this stage")), 45000);
+      })]);
+    } finally { clearTimeout(deadline); }
+  }
+  await hostStage("model limits", runModelLimitsHostChecks);
+  await hostStage("native cache", runNativeCacheHostChecks);
 } finally {
-  try { for (const ctx of contexts.reverse()) await ctx.fiber.dispose(); }
+  try { await disposeHostContexts(contexts); }
   finally { hooks.deregister(); globalThis.fetch = fetchBefore; rmSync(task, { recursive: true, force: true }); }
 }
+console.log("request plus host: " + checks + " checks passed (actual DSH " + manifest.version + ")");
