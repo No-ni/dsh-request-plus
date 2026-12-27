@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import vm from "node:vm";
-import { IMAGE_DEFAULTS, plainConfig } from "../lib/config.js";
+import { IMAGE_DEFAULTS, plainConfig, imageConfig, imageOptimizationMode } from "../lib/config.js";
 import { installImageOffloadBatching, installIdleImageOffload } from "../lib/image-offload.js";
 import { imageBudgetOps } from "../lib/image-budget.js";
 import { runModelLimitsHostChecks } from "./model-limits-host.mjs";
@@ -276,6 +276,15 @@ try {
   assert.equal(parsed.images.maxRequestImages, 15);
   assert.equal(parsed.images.imageOffloadCountQuantum, 14);
   assert.equal(parsed.images.imageIdleSteps, 8);
+  assert.equal(parsed.imageOptimizationMode, undefined, "the schema must preserve legacy mode inference");
+  const customImages = { ...IMAGE_DEFAULTS, maxRequestImages: 13, imageOffloadCountQuantum: 12 };
+  const legacyImages = plainConfig(standalone.Config({ images: customImages }));
+  assert.equal(imageOptimizationMode(legacyImages), "manual");
+  assert.deepEqual(imageConfig(legacyImages), customImages);
+  const automaticImages = plainConfig(standalone.Config({ imageOptimizationMode: "auto", images: customImages }));
+  assert.deepEqual(imageConfig(automaticImages), IMAGE_DEFAULTS);
+  assert.deepEqual(automaticImages.images, customImages);
+  assert.throws(() => standalone.Config({ imageOptimizationMode: "invalid" }));
   ok("standalone host entry loads with the actual host schema and has its own identity");
   const entryContext = new Context(); contexts.push(entryContext);
   let settingsConfigured = 0;
@@ -519,14 +528,9 @@ try {
     window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
   });
   const html = renderToStaticMarkup(React.createElement(client.SettingsPage, { ctl: { read() {}, updates: client.createUpdateController() } }));
-  for (const title of ["DSH 请求增强", "上传压缩", "模型上限", "允许手动调整模型上限", "图片管理", "版本"]) assert.ok(html.includes(title));
-  assert.equal((html.match(/type="number"/g) ?? []).length, 6);
-  assert.ok(html.includes("单图体积上限"));
-  assert.ok(html.includes("图片数量上限同时用于分摊总图片预算"));
-  assert.ok(html.includes('value="200"'));
-  assert.ok(html.includes('value="3584"'));
-  assert.ok(html.includes('value="15"'));
-  assert.ok(html.includes('value="14"'));
+  for (const title of ["DSH 请求增强", "上传压缩", "上下文优化", "图片优化", "版本"]) assert.ok(html.includes(title));
+  assert.ok(!html.includes('type="number"') && !html.includes("350K") && !html.includes("64K"), "collapsed optimization cards hide their parameters");
+  assert.equal((html.match(/type="number"/g) ?? []).length, 0);
   const requestHtml = renderToStaticMarkup(React.createElement(client.RequestTable, { rows: [{
     id: "sample", provider: "fixture", model: "fixture-model", api: "chat/completions", startedAt: 0,
     originalBytes: 1024, sentBytes: 256, savedPercent: 75, encoding: "gzip", httpStatus: 200, status: "complete",
@@ -536,9 +540,14 @@ try {
   for (const label of ["节省 75.0%", "1.0KB", "256B", "2 次发送", "HTTP 415", "首token", "发送", "服务端", "响应体"]) assert.ok(requestHtml.includes(label), label);
   assert.equal((requestHtml.match(/<th /g) ?? []).length, 11);
   assert.equal(requestHtml.includes("aria-expanded"), false);
-  assert.ok(html.includes('value="8"'));
-  ok("actual React renders the one-page settings layout and six image controls without a browser");
-  await runModelLimitsHostChecks({ task, contexts, ok });
+  ok("actual React renders the one-page settings layout with collapsed optimization cards without a browser");
+  // HMR uses unreferenced timers; keep the standalone check alive and bound a stalled service.
+  let modelDeadline;
+  try {
+    await Promise.race([runModelLimitsHostChecks({ task, contexts, ok }), new Promise((_, reject) => {
+      modelDeadline = setTimeout(() => reject(new Error("model host checks timed out after 45 seconds")), 45000);
+    })]);
+  } finally { clearTimeout(modelDeadline); }
   console.log("request plus host: " + checks + " checks passed (actual DSH " + manifest.version + ")");
 } finally {
   try { for (const ctx of contexts.reverse()) await ctx.fiber.dispose(); }

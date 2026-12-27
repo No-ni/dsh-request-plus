@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
 import { gzipSync, gunzipSync, brotliDecompressSync } from "node:zlib";
-import { IMAGE_DEFAULTS, validateImages, plainConfig } from "../lib/config.js";
+import { IMAGE_DEFAULTS, validateImages, plainConfig, imageConfig, imageOptimizationMode } from "../lib/config.js";
 import { compilePolicies, indexEndpoints, resolvePolicy, planCompression, readHeader, isForcedCompressionEndpoint } from "../lib/compress.js";
 import { installCompression, ownFetch } from "../lib/compression.js";
 import { imageBlocks, imageTargets, imageIdleDecision, installImageOffloadBatching, installIdleImageOffload, targetCount } from "../lib/image-offload.js";
@@ -404,7 +404,7 @@ test("client controller exposes one settings page and submits image parameters a
   assert.equal(registrations.filter(entry => entry.name === "settings.section").length, 1);
   assert.equal(registrations.filter(entry => entry.name === "conversation.view").length, 1);
 });
-test("settings show owned sites as forced br without editable channel controls", async () => {
+test("settings sort owned automatic sites last and keep their br controls read-only", async () => {
   let snapshot, state = 0;
   const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
     useState(initial) { return [state++ === 0 ? snapshot : typeof initial === "function" ? initial() : initial, () => {}]; },
@@ -421,6 +421,7 @@ test("settings show owned sites as forced br without editable channel controls",
   const ctl = client.createController({ remote: { settings: { describe: async () => answer({ namespaces: rows }) },
     llm: { listProviders: async () => answer(providers), listConfigurableProviders: async () => answer(directory) } } });
   snapshot = await ctl.read();
+  assert.deepEqual(Array.from(snapshot.routes, route => route.id), ["other", "owned", "ip"]);
   for (const route of snapshot.routes) {
     assert.equal(route.forced, route.id !== "other");
     assert.equal(route.enabled, true);
@@ -437,15 +438,17 @@ test("settings show owned sites as forced br without editable channel controls",
   };
   visit(client.SettingsPage({ ctl }));
   assert.equal(nodes.filter(node => node.type === "select").length, 1);
-  assert.equal(nodes.filter(node => node.type === "input" && node.props.type === "checkbox").length, 2);
-  assert.equal(nodes.filter(node => node.type === "span" && node.children[0] === "强制开启").length, 2);
+  assert.equal(nodes.filter(node => node.type === "input" && node.props.type === "checkbox").length, 1);
+  assert.equal(nodes.filter(node => node.type === "input" && node.props.type === "number").length, 0);
+  assert.equal(nodes.filter(node => node.type === "span" && node.children[0] === "自动优化").length, 2);
+  assert.equal(nodes.filter(node => node.props["aria-expanded"] === false).length, 2);
 });
 
-test("model lock checkbox saves both-parameter unlock at the current revision without discarding image drafts", async () => {
+test("turning context automation off unlocks both parameters without discarding image drafts", async () => {
   const draft = { requestImageMaxBytes: "123", requestImagePixelBudget: "1440000", maxRequestImageBytes: "3584",
     maxRequestImages: "15", imageOffloadCountQuantum: "14", imageIdleSteps: "8" };
   const original = { ns: "request-plus", revision: 7, writable: true, images: IMAGE_DEFAULTS, routes: [], allowModelLimitEditing: false };
-  const states = [original, draft, true, false, null, null, null], touched = [];
+  const states = [original, draft, true, false, null, null, null, true, false], touched = [];
   let cursor = 0, mutation;
   const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
     useState() { const index = cursor++; return [states[index], value => { touched.push(index); states[index] = value; }]; },
@@ -459,11 +462,60 @@ test("model lock checkbox saves both-parameter unlock at the current revision wi
     if (value && typeof value === "object") { nodes.push(value); visit(value.children); }
   };
   visit(client.SettingsPage({ ctl }));
-  const toggle = nodes.find(node => node.props["aria-label"] === "允许手动调整模型上限");
-  assert.equal(toggle.props.checked, false); assert.equal(toggle.props.disabled, false);
-  await toggle.props.onChange({ target: { checked: true } });
+  const toggle = nodes.find(node => node.props["aria-label"] === "上下文自动优化");
+  assert.equal(toggle.props.checked, true); assert.equal(toggle.props.disabled, false);
+  await toggle.props.onChange({ target: { checked: false } });
   assert.equal(mutation.snapshot.revision, 7);
   assert.equal(JSON.stringify(mutation.ops), JSON.stringify([{ op: "set", path: ["allowModelLimitEditing"], value: true }]));
   assert.equal(touched.includes(1), false); assert.equal(touched.includes(2), false);
   assert.equal(states[0].allowModelLimitEditing, true); assert.equal(states[1], draft); assert.equal(states[2], true);
+});
+
+test("image modes preserve legacy custom parameters and use recommendations only in automatic mode", () => {
+  const client = loadClient();
+  const customized = { ...IMAGE_DEFAULTS, maxRequestImages: 13, imageOffloadCountQuantum: 12, imageIdleSteps: 0 };
+  for (const config of [{}, { images: IMAGE_DEFAULTS }, { images: customized },
+    { imageOptimizationMode: "auto", images: customized }, { imageOptimizationMode: "manual", images: IMAGE_DEFAULTS }]) {
+    assert.equal(client.imageOptimizationMode(config), imageOptimizationMode(config));
+  }
+  assert.equal(imageOptimizationMode({}), "auto");
+  assert.equal(imageOptimizationMode({ images: customized }), "manual");
+  assert.deepEqual(imageConfig({ images: customized }), customized);
+  const config = { imageOptimizationMode: "auto", images: customized };
+  assert.deepEqual(imageConfig(config), IMAGE_DEFAULTS);
+  assert.deepEqual(config.images, customized, "automatic mode must not rewrite stored manual settings");
+  config.imageOptimizationMode = "manual";
+  assert.deepEqual(imageConfig(JSON.parse(JSON.stringify(config))), customized, "manual settings survive a cold reload");
+  assert.deepEqual(imageConfig({ get: () => config, [Symbol("cosmokit.volatile")]: true }), customized);
+});
+
+test("image automation saves its mode alone and preserves a dirty draft at the current revision", async () => {
+  const draft = { requestImageMaxBytes: "123", requestImagePixelBudget: "1440000", maxRequestImageBytes: "3584",
+    maxRequestImages: "13", imageOffloadCountQuantum: "12", imageIdleSteps: "8" };
+  const original = { ns: "request-plus", revision: 7, writable: true, images: IMAGE_DEFAULTS, routes: [],
+    allowModelLimitEditing: true, imageOptimizationMode: "manual" };
+  const states = [original, draft, true, false, null, null, null, false, true], touched = [];
+  let cursor = 0, mutation;
+  const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState() { const index = cursor++; return [states[index], value => { touched.push(index); states[index] = value; }]; },
+    useRef: value => ({ current: value }), useCallback: callback => callback, useEffect() {},
+  };
+  const client = loadClient(React);
+  const ctl = { async write(snapshot, ops) { mutation = { snapshot, ops }; },
+    async read() { return { ...original, revision: 8, imageOptimizationMode: "auto" }; } };
+  const nodes = [], visit = value => {
+    if (Array.isArray(value)) return value.forEach(visit);
+    if (value && typeof value === "object") { nodes.push(value); visit(value.children); }
+  };
+  visit(client.SettingsPage({ ctl }));
+  const toggle = nodes.find(node => node.props["aria-label"] === "图片自动优化");
+  assert.equal(toggle.props.checked, false);
+  assert.equal(nodes.filter(node => node.type === "input" && node.props.type === "number").length, 6);
+  await toggle.props.onChange({ target: { checked: true } });
+  assert.equal(mutation.snapshot.revision, 7);
+  assert.equal(JSON.stringify(mutation.ops), JSON.stringify([{ op: "set", path: ["imageOptimizationMode"], value: "auto" }]));
+  assert.equal(states[0].allowModelLimitEditing, true);
+  assert.equal(states[0].imageOptimizationMode, "auto");
+  assert.equal(touched.includes(1), false); assert.equal(touched.includes(2), false);
+  assert.equal(states[1], draft); assert.equal(states[2], true);
 });

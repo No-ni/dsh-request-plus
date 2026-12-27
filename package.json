@@ -1,6 +1,6 @@
 {
   "name": "dsh-request-plus",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "DSH 请求增强：上传请求压缩、模型上限锁、图片预算与原生图片自动退役。",
   "type": "module",
   "license": "MIT",
