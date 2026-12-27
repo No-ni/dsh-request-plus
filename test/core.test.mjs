@@ -399,7 +399,8 @@ test("client controller exposes one settings page and submits image parameters a
   assert.match(client.parseImages(tiny).errors.maxRequestImages, /Base64/);
   const registrations = [];
   client.apply({ remote: {}, slots: { inject: (_name, callback) => callback(), register: entry => { registrations.push(entry); } } });
-  assert.equal(registrations.length, 2);
+  assert.equal(registrations.length, 3);
+  assert.equal(registrations.filter(entry => entry.name === "shell.overlay").length, 1);
   assert.equal(registrations.filter(entry => entry.name === "settings.section").length, 1);
   assert.equal(registrations.filter(entry => entry.name === "conversation.view").length, 1);
 });

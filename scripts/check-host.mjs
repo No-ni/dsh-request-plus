@@ -292,9 +292,10 @@ try {
   const entryOwner = await entryContext.plugin(standalone, {});
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(settingsConfigured, 1);
-  assert.equal(routes.length, 2);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(routes.length, 6);
   assert.equal(routes[0].path, "/api/request-plus/version");
-  assert.deepEqual(await (await routes[0].fetch()).json(), { version: "0.1.0", distribution: "local" });
+  assert.deepEqual(await (await routes[0].fetch()).json(), { version: "0.1.1", distribution: "local" });
   const requestRoute = routes.find(route => route.path === "/api/request-plus/requests");
   assert.equal((await requestRoute.fetch(new Request("https://fixture.invalid/api/request-plus/requests"))).status, 400);
   const emptyHistory = await requestRoute.fetch(new Request("https://fixture.invalid/api/request-plus/requests?sessionId=empty"));
@@ -516,7 +517,7 @@ try {
   vm.runInNewContext(readFileSync(new URL("../lib/client.js", import.meta.url), "utf8"), {
     window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
   });
-  const html = renderToStaticMarkup(React.createElement(client.SettingsPage, { ctl: { read() {} } }));
+  const html = renderToStaticMarkup(React.createElement(client.SettingsPage, { ctl: { read() {}, updates: client.createUpdateController() } }));
   for (const title of ["DSH 请求增强", "上传压缩", "模型上限", "允许手动调整模型上限", "图片管理", "版本"]) assert.ok(html.includes(title));
   assert.equal((html.match(/type="number"/g) ?? []).length, 6);
   assert.ok(html.includes("单图体积上限"));

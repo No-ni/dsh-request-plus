@@ -1,6 +1,6 @@
 {
   "name": "dsh-request-plus",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DSH 请求增强：上传请求压缩、模型上限锁、图片预算与原生图片自动退役。",
   "type": "module",
   "license": "MIT",
@@ -26,7 +26,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "node scripts/check.mjs",
-    "check:host": "node scripts/check-host.mjs"
+    "check:host": "node scripts/check-host.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "keywords": [
     "dsh",
@@ -46,7 +47,8 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
-        "@deepseek-ai/dsh-client-ui-settings"
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
   },
