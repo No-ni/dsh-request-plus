@@ -1,0 +1,4 @@
+# One independent plugin. Native compaction and image projection remain host-owned.
+- insert:
+    - id: request-plus
+      name: dsh-request-plus

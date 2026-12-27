@@ -1,0 +1,57 @@
+{
+  "name": "dsh-request-plus",
+  "version": "0.1.0",
+  "description": "DSH 请求增强：上传请求压缩、模型上限锁、图片预算与原生图片自动退役。",
+  "type": "module",
+  "license": "MIT",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "dsh.bundle.patch.yml",
+    "CHANGELOG.md",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.18.2"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check.mjs",
+    "check:host": "node scripts/check-host.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "compression",
+    "image-offload"
+  ],
+  "meta": {
+    "title": "DSH 请求增强",
+    "description": "上传请求压缩、模型上限锁、图片预算与自动退役管理。"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./dsh.bundle.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/No-ni/dsh-request-plus.git"
+  }
+}

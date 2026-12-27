@@ -1,0 +1,11 @@
+node_modules/
+*.tgz
+.DS_Store
+coverage/
+docs/
+.agents/
+.cache/
+AGENTS.md
+AGENT.md
+Agent*.md
+agent*.md
